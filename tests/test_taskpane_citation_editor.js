@@ -64,6 +64,9 @@ function createEditor() {
   dom.window.testCalls = calls;
   // Keep Word selection, editing, and renumbering real; replace external sync and bibliography I/O.
   const expose = `
+    formatBibliography = async function (ids) {
+      return { entries: ids.map((id) => "Paper " + id), paperIds: ids };
+    };
     updateBibliographyFromState = async function (next) {
       globalThis.testCalls.updates += 1;
       await refreshCitationsForStyle(next);

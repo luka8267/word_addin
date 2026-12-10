@@ -397,6 +397,12 @@
     try {
       const documentState = await loadDocumentState();
       documentState.style = getCurrentStyle();
+      const existingControls = new Set(await getCitationControlIdsInDocument());
+      assertRecognizedCitationControls(existingControls, mapCitationsByControlId(documentState.citations));
+      const existingPaperIds = documentState.citations
+        .filter((citation) => existingControls.has(String(citation.controlId)))
+        .flatMap((citation) => citation.paperIds);
+      await formatCompleteBibliography([...new Set([...existingPaperIds, String(paper.id)])], documentState.style);
       await Word.run(async function (context) {
         const selection = context.document.getSelection();
         const parentControl = selection.parentContentControlOrNullObject;
@@ -1084,9 +1090,7 @@
     }
 
     const documentState = await loadDocumentState();
-    documentState.citations = (documentState.citations || []).filter(function (citation) {
-      return String(citation.controlId) !== controlId;
-    });
+    const prepared = await prepareBibliographyRefresh(documentState, controlId);
 
     await Word.run(async function (context) {
       const controls = context.document.contentControls;
@@ -1095,13 +1099,14 @@
       const control = controls.items.find(function (item) {
         return item.tag === CITATION_TAG && String(item.id) === controlId;
       });
-      if (control) {
-        control.delete(false);
-        await context.sync();
+      if (!control) {
+        throw new Error("削除対象の引用が見つかりません。更新を中止しました。");
       }
+      control.delete(false);
+      await context.sync();
     });
 
-    await updateBibliographyFromState(documentState);
+    await updateBibliographyFromState(documentState, prepared);
     await loadDocumentCitationSummary(documentState);
     state.hasLoadedDocumentCitations = true;
     await checkDocumentCitationSync(documentState);
@@ -1173,13 +1178,11 @@
     requestInit.headers = authHeaders(requestInit.headers);
     const response = await fetch(url, requestInit);
     if (!response.ok) {
-      let detail = "";
-      try {
-        const payload = await response.json();
-        detail = payload && payload.error ? ` - ${payload.error}` : "";
-      } catch (error) {
-        detail = "";
+      const payload = await response.json().catch(() => null);
+      if (response.status === 409 && Array.isArray(payload?.missingPaperIds) && payload.missingPaperIds.length) {
+        throw missingCitationPapersError(payload.missingPaperIds);
       }
+      const detail = payload?.error ? ` - ${payload.error}` : "";
       if (/bad_jwt|invalid JWT|token signature is invalid/i.test(detail)) {
         saveAuthState(null);
         state.results = [];
@@ -1552,7 +1555,44 @@
     citationRange.font.superscript = shouldSuperscriptStyle(style);
   }
 
-  async function refreshCitationsForStyle(documentState) {
+  function missingCitationPapersError(paperIds) {
+    const uniqueIds = [...new Set(paperIds.map(String))];
+    const ids = uniqueIds.slice(0, 10).join(", ");
+    const remaining = uniqueIds.length > 10 ? `、ほか${uniqueIds.length - 10}件` : "";
+    return new Error(`取得できない引用文献があります（文献ID: ${ids}${remaining}）。Bunkenの文献を確認してから再試行してください。`);
+  }
+
+  async function formatCompleteBibliography(paperIds, style) {
+    const result = await formatBibliography(paperIds, style);
+    if (Array.isArray(result.paperIds)) {
+      const returned = new Set(result.paperIds.map(String));
+      const missing = paperIds.filter((id) => !returned.has(String(id)));
+      if (missing.length) throw missingCitationPapersError(missing);
+    }
+    if (!Array.isArray(result.entries) || result.entries.length !== paperIds.length ||
+        (result.paperIds != null && (!Array.isArray(result.paperIds) ||
+          result.paperIds.length !== paperIds.length ||
+          result.paperIds.some((id, i) => String(id) !== String(paperIds[i]))))) {
+      throw new Error("参考文献の取得結果が本文引用と一致しないため、更新を中止しました。");
+    }
+    return result;
+  }
+
+  function assertRecognizedCitationControls(controlIds, citationsByControlId) {
+    for (const controlId of controlIds) {
+      if (!citationsByControlId.get(String(controlId))?.paperIds.length) {
+        throw new Error("このアドインでは読み取れない引用があります。文書を変更せず中止しました。引用を挿入したアドインで開いてください。");
+      }
+    }
+  }
+
+  function requireCitationsForRefresh(numbering) {
+    if (!numbering.orderedPaperIds.length) {
+      throw new Error("読み取れる引用が0件のため、本文・参考文献・同期データを変更しませんでした。");
+    }
+  }
+
+  async function prepareCitationRefresh(documentState, removeControlId = "") {
     const activeStyle = normalizeStyleName(documentState.style || getCurrentStyle());
     let orderedPaperIds = [];
     let nextCitations = [];
@@ -1564,13 +1604,16 @@
 
       const citationsByControlId = mapCitationsByControlId(documentState.citations);
       const controlsInOrder = controls.items.filter(function (item) { return item.tag === CITATION_TAG; });
+      const controlIds = controlsInOrder.map((control) => String(control.id));
+      assertRecognizedCitationControls(controlIds, citationsByControlId);
+      if (removeControlId && !controlIds.includes(removeControlId)) {
+        throw new Error("削除対象の引用が見つかりません。更新を中止しました。");
+      }
       const seenPaperIds = new Map();
 
       controlsInOrder.forEach(function (control) {
+        if (String(control.id) === removeControlId) return;
         const citation = citationsByControlId.get(String(control.id));
-        if (!citation || !citation.paperIds.length) {
-          return;
-        }
         const referenceNumbers = citation.paperIds.map(function (paperId) {
           if (!seenPaperIds.has(paperId)) {
             seenPaperIds.set(paperId, seenPaperIds.size + 1);
@@ -1615,7 +1658,12 @@
           };
         }),
       });
-      const renderedItems = response.items || [];
+      const renderedItems = response.items;
+      if (!Array.isArray(renderedItems) || renderedItems.length !== flatItems.length ||
+          renderedItems.some((item, i) => String(item?.paperId) !== String(flatItems[i].paperId) ||
+            typeof item?.renderedText !== "string")) {
+        throw new Error("文献の取得結果が本文引用と一致しないため、更新を中止しました。");
+      }
       const renderedByCitation = new Map();
       renderedItems.forEach(function (item, index) {
         const source = flatItems[index];
@@ -1633,6 +1681,11 @@
       });
     }
 
+    return { activeStyle, orderedPaperIds, citations: nextCitations };
+  }
+
+  async function applyCitationRefresh(documentState, numbering) {
+    const { activeStyle, citations: nextCitations } = numbering;
     await Word.run(async function (context) {
       const controls = context.document.contentControls;
       context.load(controls, "items/id,items/tag");
@@ -1655,10 +1708,15 @@
     documentState.citations = await collectCitationContextTexts(documentState.citations);
     documentState.documentTitle = getCurrentDocumentTitle();
     documentState.style = activeStyle;
-    return {
-      orderedPaperIds,
-      citations: nextCitations,
-    };
+    return numbering;
+  }
+
+  async function refreshCitationsForStyle(documentState) {
+    const numbering = await prepareCitationRefresh(documentState);
+    if (numbering.orderedPaperIds.length && isNumericStyle(numbering.activeStyle) && !getCustomStyle(numbering.activeStyle)) {
+      await formatCompleteBibliography(numbering.orderedPaperIds, numbering.activeStyle);
+    }
+    return applyCitationRefresh(documentState, numbering);
   }
 
   async function renumberDocumentCitations() {
@@ -1671,14 +1729,22 @@
     };
   }
 
-  async function updateBibliographyFromState(documentState) {
+  async function prepareBibliographyRefresh(documentState, removeControlId = "") {
     documentState.style = getCurrentStyle();
-    const numbering = await refreshCitationsForStyle(documentState);
-    const bibliography = await formatBibliography(numbering.orderedPaperIds, documentState.style);
+    const numbering = await prepareCitationRefresh(documentState, removeControlId);
+    // Only explicit deletion of a recognized citation can intentionally leave no citations.
+    if (!removeControlId) requireCitationsForRefresh(numbering);
+    const bibliography = await formatCompleteBibliography(numbering.orderedPaperIds, numbering.activeStyle);
+    return { numbering, bibliography };
+  }
+
+  async function updateBibliographyFromState(documentState, prepared) {
+    const { numbering, bibliography } = prepared || await prepareBibliographyRefresh(documentState);
     const numberedEntries = isNumericStyle(documentState.style) && !getCustomStyle(documentState.style)
       ? numberBibliographyEntries(bibliography.entries, documentState.style)
       : (bibliography.entries || []);
     const htmlContent = buildBibliographyHtml(bibliography.title, numberedEntries);
+    await applyCitationRefresh(documentState, numbering);
 
     await Word.run(async function (context) {
       const controls = context.document.contentControls;
@@ -2166,7 +2232,13 @@
     setStatus("引用同期を修復しています。");
     try {
       const documentState = await loadDocumentState();
-      await refreshCitationsForStyle(documentState);
+      const numbering = await prepareCitationRefresh(documentState);
+      requireCitationsForRefresh(numbering);
+      // Validate the full set before any repair writes, including numeric citations.
+      if (isNumericStyle(numbering.activeStyle) && !getCustomStyle(numbering.activeStyle)) {
+        await formatCompleteBibliography(numbering.orderedPaperIds, numbering.activeStyle);
+      }
+      await applyCitationRefresh(documentState, numbering);
       await saveAndSyncDocumentState(documentState);
       await loadDocumentCitationSummary(documentState);
       state.hasLoadedDocumentCitations = true;

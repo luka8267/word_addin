@@ -47,7 +47,7 @@ function setup(initial = {}) {
         paperId: item.paperId, renderedText: `[${item.referenceNumber}]`,
       })) }) };
     }
-    return { ok: true, json: async () => ({ entries: ["1. Sample"], title: "References" }) };
+    return { ok: true, json: async () => ({ entries: payload.paperIds.map(() => "1. Sample"), title: "References" }) };
   };
   const expose = `
     collectCitationContextTexts = async function (citations) { return citations; };

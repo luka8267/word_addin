@@ -164,6 +164,23 @@ def handle_papers(handler):
     handler.json_response({"items": [paper.to_dict() for paper in papers]})
 
 
+def _load_format_papers(handler, req, paper_ids):
+    unique_ids = list(dict.fromkeys(paper_ids))
+    papers = fetch_papers_by_ids(resolve_request_context(req), unique_ids)
+    by_id = {str(paper.id): paper for paper in papers}
+    missing_ids = [paper_id for paper_id in unique_ids if paper_id not in by_id]
+    if missing_ids:
+        handler.json_response(
+            {
+                "error": "取得できない引用文献があります。",
+                "missingPaperIds": missing_ids,
+            },
+            status=409,
+        )
+        return None
+    return by_id
+
+
 def handle_citations_format(handler):
     req = handler.request_parts()
     payload = req.get_json()
@@ -171,9 +188,12 @@ def handle_citations_format(handler):
     style = payload.get("style", "vancouver")
     custom = resolve_custom_style(payload)
     paper_ids = [str(item.get("paperId")) for item in items]
-    papers = fetch_papers_by_ids(resolve_request_context(req), paper_ids)
+    by_id = _load_format_papers(handler, req, paper_ids)
+    if by_id is None:
+        return
     rendered_items = []
-    for item, paper in zip(items, papers):
+    for item, paper_id in zip(items, paper_ids):
+        paper = by_id[paper_id]
         rendered_items.append(
             {
                 "paperId": paper.id,
@@ -201,10 +221,14 @@ def handle_bibliography_format(handler):
     custom = resolve_custom_style(payload)
     paper_ids = [str(paper_id) for paper_id in payload.get("paperIds", [])]
     unique_ids = list(dict.fromkeys(paper_ids))
-    papers = fetch_papers_by_ids(resolve_request_context(req), unique_ids)
+    by_id = _load_format_papers(handler, req, unique_ids)
+    if by_id is None:
+        return
+    papers = [by_id[paper_id] for paper_id in unique_ids]
     handler.json_response(
         {
             "title": "References",
+            "paperIds": unique_ids,
             "entries": [
                 format_custom(paper, custom, "bibliographyTemplate", index + 1)
                 if custom else build_bibliography_entry(paper, style)
