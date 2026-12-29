@@ -55,8 +55,7 @@ const CASES = [
 ];
 
 function isBlockedVerifierPage(result) {
-  return /^(just a moment|checking your browser|page not found|page unavailable|access denied|forbidden)\b/i
-    .test(String(result.title || "").trim());
+  return require("../chrome_extension/extractor.js").isBlockedOrErrorPageTitle(result.title);
 }
 
 async function installExtractor(page) {
@@ -97,7 +96,8 @@ async function extractCase(browser, testCase) {
       year: payload.year,
       pages: payload.pages,
       pdfCandidates: payload.pdfCandidates.length,
-      firstPdfCandidate: payload.pdfCandidates[0] || "",
+      blocked: response?.status() >= 400 || isBlockedVerifierPage(payload),
+      firstPdfHost: payload.pdfCandidates[0] ? new URL(payload.pdfCandidates[0], page.url()).hostname : "",
       isLikelyPaper: payload.isLikelyPaper,
     };
   } catch (error) {
@@ -120,13 +120,15 @@ async function extractCase(browser, testCase) {
     for (const testCase of cases) {
       results.push(await extractCase(browser, testCase));
     }
-    console.table(results);
+    console.table(results.map(({ title, error, ...result }) => ({
+      ...result, title: (title || error || "").slice(0, 48),
+    })));
 
     const failures = results.filter((result) => {
       const testCase = CASES.find((item) => item.name === result.name);
       if (!testCase || result.error) return true;
       if (testCase.expectNotPaper) return result.isLikelyPaper;
-      if (testCase.allowBlocked && (result.status >= 400 || isBlockedVerifierPage(result))) return false;
+      if (testCase.allowBlocked && result.blocked) return result.isLikelyPaper;
       if (testCase.expectDoi && result.doi !== testCase.expectDoi) return true;
       return !result.isLikelyPaper || (!result.doi && !result.title);
     });

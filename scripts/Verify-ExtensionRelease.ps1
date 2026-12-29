@@ -30,21 +30,28 @@ if (@($manifest.host_permissions) -contains "<all_urls>") {
 }
 
 Invoke-Checked "Local extension checks" {
-    python -m json.tool ".\chrome_extension\manifest.json" | Out-Null
-    node --check ".\chrome_extension\popup.js"
-    node ".\tests\test_chrome_extension.js"
+    foreach ($file in @("extractor.js", "popup.js")) {
+        node --check ".\chrome_extension\$file"
+        if ($LASTEXITCODE -ne 0) { throw "Invalid JavaScript: $file" }
+    }
+    node --test tests/test_chrome_extension.js tests/test_extension_isolation.js tests/test_extension_popup.js
+    if ($LASTEXITCODE -ne 0) { throw "Extension tests failed." }
 }
 
 Invoke-Checked "Python API tests" {
     python -m unittest discover -s tests -v
+    if ($LASTEXITCODE -ne 0) { throw "API tests failed." }
 }
 
 Invoke-Checked "Python compile checks" {
     python -m py_compile `
         api\_bunken_vercel.py `
+        api\addin\extension\preview.py `
+        api\addin\extension\save.py `
         bunkenn\word-app\api\shared\data_access.py `
         bunkenn\word-app\api\shared\bunken_service.py `
         bunkenn\word-app\api\shared\bunken_models.py
+    if ($LASTEXITCODE -ne 0) { throw "Python compile checks failed." }
 }
 
 Invoke-Checked "GitHub raw manifest version" {
@@ -74,7 +81,7 @@ Invoke-Checked "Release ZIP version" {
         if (Test-Path $zipPath) {
             Remove-Item -LiteralPath $zipPath -Force
         }
-        $files = @("manifest.json", "popup.html", "popup.css", "popup.js", "README.md")
+        $files = @("manifest.json", "popup.html", "popup.css", "extractor.js", "popup.js", "README.md")
         Add-Type -AssemblyName System.IO.Compression
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
@@ -114,14 +121,15 @@ Invoke-Checked "Release ZIP version" {
 
 Invoke-Checked "Production extension API CORS/auth gate" {
     $api = $ApiBase.TrimEnd("/")
-    $response = curl.exe -sS -i -X POST "$api/api/addin/extension/save" -H "Content-Type: application/json" -H "Origin: chrome-extension://test" -d "{}"
-    $responseText = $response -join "`n"
-    $responseText
-    if ($responseText -notmatch "401 Unauthorized") {
-        throw "Expected unauthenticated extension save request to return 401."
-    }
-    if ($responseText -notmatch "Access-Control-Allow-Origin") {
-        throw "Expected CORS headers on extension save response."
+    foreach ($action in @("preview", "save")) {
+        $response = curl.exe -sS -i -X POST "$api/api/addin/extension/$action" -H "Content-Type: application/json" -H "Origin: chrome-extension://test" -d "{}"
+        $responseText = $response -join "`n"
+        if ($LASTEXITCODE -ne 0 -or $responseText -notmatch "(?m)^HTTP/\S+ 401\b") {
+            throw "Expected unauthenticated extension $action request to return 401."
+        }
+        if ($responseText -notmatch "Access-Control-Allow-Origin") {
+            throw "Expected CORS headers on extension $action response."
+        }
     }
 }
 

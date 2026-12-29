@@ -2,6 +2,18 @@
 
 Use this checklist before marking the bunken Chrome extension save flow as complete.
 
+For v0.3, verify the API and Word taskpane together before publishing the ZIP.
+Deploy the preview/save routes before distributing the new extension, then
+update the Streamlit package. Older v0.2 save requests remain supported. If
+rolling back, restore the previous download first; keep preview available for
+users who already installed v0.3. No schema migration is required.
+
+For an offline check with the repo's Playwright Chromium installation:
+
+```powershell
+npm run verify:extension-offline
+```
+
 ## Static and API verification
 
 Run:
@@ -17,12 +29,14 @@ Required result:
 - Python compile checks pass.
 - GitHub raw manifest version matches the local manifest.
 - Release ZIP manifest version matches the local manifest.
-- Production `/api/addin/extension/save` returns CORS headers and `401 Unauthorized` without credentials.
+- Both `/api/addin/extension/preview` and `/api/addin/extension/save` return CORS headers and HTTP 401 without credentials.
 - `chrome_extension/manifest.json` does not request `<all_urls>` host permission. Current-tab extraction should rely on `activeTab`.
 
 ## Authenticated production smoke
 
-Prefer a test bunken account.
+This writes to the database and Storage. Use only an authorized test account,
+after verifying a restorable backup. The smoke script covers the older save
+contract; use the browser checks below for the interactive v0.3 flow.
 
 Run either:
 
@@ -49,23 +63,25 @@ Required result:
 
 ## Browser extension smoke
 
-1. Open bunken and confirm the Chrome extension sidebar says the expected version, for example `ダウンロード版: v0.2.6`.
+1. Open bunken and confirm the Chrome extension sidebar says the expected version, for example `ダウンロード版: v0.3.0`.
 2. Download the ZIP and extract it.
 3. Open `chrome://extensions` or `brave://extensions`.
 4. Remove the old `bunken Web Importer` extension if installed.
 5. Load the extracted `bunken-web-importer` folder with `Load unpacked`.
 6. Open a real paper landing page with DOI metadata.
 7. Open the extension popup.
-8. Confirm the popup shows title, DOI, and PDF candidate count.
-9. Log in with the same bunken account.
+8. Log in with the same test account.
+9. Confirm the preview shows title, DOI and file choices. Edit one field and choose tags and a collection.
 10. Click `bunken に保存`.
 
 Required result:
 
-- First save reports `bunken に保存しました。`
-- Repeating the save reports `すでに bunken に登録されています。`
+- First save reports `文献を保存しました。` and preserves the edited field.
+- Refreshing the page information detects the item. Compare differences, confirm that attachments cannot be replaced and that classifications are additive.
+- Check title/year-only matches need confirmation; conflicting DOIs must not be joined.
+- Check Scholar and PubMed selection, review, existing-item skip and unverified opt-in, without automatic PDF downloads.
 - If a PDF can be fetched by the API, the popup reports PDF saved.
-- If the publisher blocks API PDF fetching, the popup shows a PDF candidate and tells the user to upload manually.
+- If the publisher blocks API PDF fetching, the popup distinguishes the attachment error from the paper save. Confirm the candidate can still be opened.
 - The paper appears in the bunken list after refresh.
 
 ## Completion decision

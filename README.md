@@ -38,10 +38,10 @@ Smoke test:
 1. Open a paper landing page with citation metadata, DOI, or PDF links.
 2. Open the extension popup.
 3. Confirm title, DOI, and PDF candidate count are shown.
-4. Click `bunken に保存`.
-5. Confirm the popup reports either `bunken に保存しました。` or `すでに bunken に登録されています。`.
-6. Open bunken and confirm the saved paper appears near the latest imported records.
-7. If a PDF was saved, confirm the paper has a PDF attachment. If the publisher blocks API PDF fetching, use `PDF候補を開く` and upload manually from bunken.
+4. Review the Crossref match, edit missing fields, then choose a PDF, supplement, collection and tags as needed.
+5. Click `bunken に保存`. For an existing record, compare differences and add only missing files or classifications.
+6. Use `文献詳細を開く` to check the saved item. If the publisher blocks API fetching, open the candidate and upload manually.
+7. See [the extension guide](chrome_extension/README.md) for search result imports and update instructions.
 
 API smoke test with a real authenticated user:
 

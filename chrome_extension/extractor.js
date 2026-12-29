@@ -8,10 +8,12 @@ function cleanMetadataText(value) {
 
 function cleanPaperTitle(value, journal = "") {
   let text = cleanMetadataText(value);
-  const template = document.createElement("template");
-  template.innerHTML = text;
-  template.content.querySelectorAll("script, style").forEach(node => node.remove());
-  text = template.content.textContent;
+  // Meta attributes have already been decoded by the browser. Treat any
+  // remaining publisher markup as text, even on Trusted Types pages.
+  text = text.replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+    .replace(/<\/?(?:[a-z]+:)?(?:sup|sub|i|b|em|strong|span|italic|bold|math|mi|mn|mo|mrow|msub|msup|title|br)\b[^>]*>/gi, "")
+    .replace(/&amp;/gi, "&").replace(/&nbsp;/gi, " ");
   text = text.replace(/(\b[A-Z][a-z]?)\uf8ff(?=[A-Z][a-z]?\b)/g, "$1-");
   text = text.replace(/(?:\$\$|\$)?\\pi\s*(?:\$\$|\$)?/g, "π");
   text = text.replace(/\s*\|(?:[^|]*\|)?\s*(?:Springer Nature Link|SpringerLink)\s*$/i, "");
@@ -54,6 +56,7 @@ function splitPersonList(values) {
 
 function isLikelyPaperPayload(value) {
   const payload = value && typeof value === "object" ? value : {};
+  if (payload.isLikelyPaper === false || isBlockedOrErrorPageTitle(payload.title)) return false;
   const metadata = payload.metadata && typeof payload.metadata === "object" ? payload.metadata : {};
   const doi = normalizeDoi(
     payload.doi
@@ -107,8 +110,9 @@ function firstDoiFromValues(values) {
 }
 
 function isBlockedOrErrorPageTitle(value) {
-  return /^(just a moment|checking your browser|page not found|page unavailable|access denied|forbidden|error)\b/i
-    .test(String(value || "").trim());
+  const title = String(value || "").trim();
+  return /^(just a moment|checking your browser|page not found|page unavailable|access denied|forbidden|error)\b/i.test(title)
+    || /^(?:verifying(?: you are human)?[. …]*|pubmed\.ncbi\.nlm\.nih\.gov|springer nature|(?:403|404|503)(?:\s+.*)?)$/i.test(title);
 }
 
 function extractJsonLdObjects() {
@@ -130,6 +134,30 @@ function extractJsonLdObjects() {
   };
   roots.forEach(visit);
   return flattened;
+}
+
+function extractSearchResults() {
+  const scholar = /(^|\.)scholar\.google\./i.test(location.hostname) && location.pathname === "/scholar";
+  const pubmed = location.hostname === "pubmed.ncbi.nlm.nih.gov" && location.pathname === "/" && location.search;
+  if (!scholar && !pubmed) return null;
+  const results = [];
+  const rows = document.querySelectorAll(scholar ? ".gs_r.gs_or" : "article.full-docsum");
+  for (const row of rows) {
+    const anchor = row.querySelector(scholar ? ".gs_rt a" : "a.docsum-title");
+    if (!anchor || !/^https?:\/\//.test(anchor.href)) continue;
+    const title = cleanPaperTitle(anchor.textContent);
+    const info = row.querySelector(scholar ? ".gs_a" : ".docsum-journal-citation.full-journal-citation")?.textContent || "";
+    const doi = firstDoiFromValues([anchor.href, info]);
+    const year = info.match(/\b(?:19|20)\d{2}\b/)?.[0] || "";
+    if (!title || (!doi && !year)) continue;
+    const authorLine = scholar ? info.split(/\s+-\s+/)[0] :
+      row.querySelector(".docsum-authors.full-authors")?.textContent || "";
+    const authors = authorLine.split(",").map(name => name.trim().replace(/\.$/, ""))
+      .filter(name => name && !/…|\.{2}|et al$/i.test(name));
+    const journal = scholar ? "" : info.split(/\b(?:19|20)\d{2}\b/)[0].trim().replace(/\.$/, "");
+    results.push({ url: anchor.href, title, doi, authors, journal, year });
+  }
+  return results;
 }
 
 function extractFromPage() {
@@ -170,9 +198,11 @@ function extractFromPage() {
   const periodical = ancestry.find(item => /periodical/i.test(asArray(item["@type"]).join(" ")));
   const jsonLdJournal = textFromJsonLd(periodical || ancestry.at(-1) || parent);
   const jsonLdAuthors = asArray(scholarly.author || scholarly.creator).map(textFromJsonLd);
+  const supporting = [];
   const links = allLinks
     .filter((node) => {
       const href = node.href || node.getAttribute("href") || "";
+      if (node.closest?.("aside, [role=doc-bibliography], .references, .reference, .article-references, .citation, .related-articles")) return false;
       const label = [
         node.textContent,
         node.getAttribute("aria-label"),
@@ -180,8 +210,12 @@ function extractFromPage() {
         node.getAttribute("type"),
         node.getAttribute("rel"),
       ].join(" ");
-      return /\.pdf(?:$|[?#])|pdf|full|pdfplus|download/i.test(href)
-        || /pdf|full text|download/i.test(label);
+      if (/supporting (?:information|material)|supplement(?:ary|al)? (?:file|data|information|material)|[._/-](?:si\d*|suppl\w*|esm\d*)[._/-]|\/suppl\//i.test(href + " " + label)) {
+        if (/pdf|download/i.test(href + " " + label)) supporting.push(href);
+        return false;
+      }
+      return /\.pdf(?:$|[?#])|\/(?:e?pdf(?:plus|direct|ft)?|pdfreader)(?:$|[/?#])|[?&](?:format|type)=pdf\b/i.test(href)
+        || /\bpdf\b/i.test(label);
     })
     .map((node) => node.href || node.getAttribute("href") || "");
   const canonicalUrls = allLinks
@@ -192,16 +226,20 @@ function extractFromPage() {
     .filter((href) => /doi\.org\/10\.|\/doi\/10\./i.test(href));
   const citationPdf = byName(["citation_pdf_url", "dc.identifier", "prism.url", "wkhealth_pdf_url"])
     .filter((value) => /\.pdf(?:$|[?#])|pdf|full|pdfplus/i.test(value));
-  const textDoi = (document.body?.innerText || location.href).match(DOI_RE)?.[0] || "";
+  const hasArticleMetadata = jsonLdIsScholarly || Boolean(first(["citation_title", "citation_journal_title"]));
+  const linkedDois = unique(doiLinkValues.map(normalizeDoi));
   const pageDoiCandidate = firstDoiFromValues([
     first(["citation_doi", "dc.identifier", "dc.identifier.doi", "prism.doi", "bepress_citation_doi"]),
     jsonLdDoi,
     ...canonicalUrls,
     location.href,
-    ...doiLinkValues,
-    textDoi,
+    hasArticleMetadata && linkedDois.length === 1 ? linkedDois[0] : "",
   ]);
   const pageDoi = DOI_RE.test(pageDoiCandidate) ? pageDoiCandidate : "";
+  const belongsToPaper = href => {
+    const linked = firstDoiFromValues([href]).replace(/\.pdf$/i, "");
+    return !linked || !pageDoi || linked.toLowerCase() === pageDoi.toLowerCase();
+  };
   const derivedPdfCandidates = [];
   if (location.hostname === "pubs.acs.org" && pageDoi) {
     derivedPdfCandidates.push(`https://pubs.acs.org/doi/pdfplus/${pageDoi}`);
@@ -229,8 +267,7 @@ function extractFromPage() {
     const articleId = new URLSearchParams(location.search).get("id");
     if (articleId) derivedPdfCandidates.push(`${location.origin}${location.pathname}?id=${articleId}&type=printable`);
   }
-  const isGoogleScholarSearch = /(^|\.)scholar\.google\./i.test(location.hostname)
-    && /\/scholar\b/i.test(location.pathname);
+  const searchResults = isBlockedOrErrorPageTitle(document.title) ? null : extractSearchResults();
   const citationTitle = first(["citation_title", "dc.title", "dcterms.title"]);
   const citationJournal = first(["citation_journal_title", "prism.publicationName"]);
   const citationDate = first(["citation_cover_date", "citation_publication_date", "citation_date", "citation_year", "prism.publicationDate", "dc.date", "dcterms.issued"]);
@@ -256,7 +293,7 @@ function extractFromPage() {
     || scholarly.name
     || first(["og:title", "twitter:title"])
     || document.title, citationJournal || jsonLdJournal);
-  const isBlockedOrErrorPage = isBlockedOrErrorPageTitle(title || document.title);
+  const isBlockedOrErrorPage = isBlockedOrErrorPageTitle(title) || isBlockedOrErrorPageTitle(document.title);
   const metadata = {
     title,
     citation_title: citationTitle,
@@ -293,12 +330,14 @@ function extractFromPage() {
       || scholarly.abstract
       || scholarly.description
       || "",
-    pdfCandidates: unique([...derivedPdfCandidates, ...citationPdf, ...links]),
+    pdfCandidates: unique([...derivedPdfCandidates, ...citationPdf, ...links.filter(belongsToPaper)]),
+    supportingCandidates: unique(supporting),
+    searchResults,
     isLikelyPaper: isLikelyPaperPayload({
       url: location.href,
       doi: pageDoi,
       metadata,
-    }) && !isGoogleScholarSearch && !isBlockedOrErrorPage,
+    }) && searchResults === null && !isBlockedOrErrorPage,
     metadata,
   };
 }

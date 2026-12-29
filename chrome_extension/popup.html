@@ -11,6 +11,7 @@
     <header>
       <h1>bunken</h1>
       <span id="status">未接続</span>
+      <button id="logout" class="link" type="button" hidden>ログアウト</button>
     </header>
 
     <section id="updateNotice" class="notice" hidden>
@@ -33,26 +34,80 @@
     </form>
 
     <section id="importPanel" hidden>
-      <section id="preview" hidden>
-        <strong id="title"></strong>
-        <p id="meta"></p>
-        <p id="doi"></p>
-        <p id="pdf"></p>
-        <label id="pdfSelectWrap" hidden>PDF候補
-          <select id="pdfCandidate"></select>
-        </label>
-      </section>
-
-      <div class="actions">
-        <button id="extract">ページ情報を更新</button>
-        <button id="save">bunken に保存</button>
+      <fieldset id="controls">
+        <section id="preview" hidden>
+          <div class="actions">
+            <span id="verification"></span>
+            <button id="edit" type="button" class="link">書誌情報を編集</button>
+          </div>
+          <strong id="title"></strong>
+          <p id="authors"></p>
+          <p id="meta"></p>
+          <p id="doi"></p>
+          <p id="missing"></p>
+          <div id="existing" hidden>
+            <strong id="existingLabel"></strong>
+            <p id="existingTitle"></p>
+            <details id="comparison" hidden>
+              <summary id="comparisonTitle">登録内容と比較</summary>
+              <div id="differences"></div>
+            </details>
+            <label id="confirmMatchWrap" class="inline" hidden>
+              <input type="checkbox" id="confirmMatch">同じ文献であることを確認しました
+            </label>
+            <button id="openItem" type="button" class="link">文献詳細を開く</button>
+          </div>
+        </section>
+        <section id="editor" hidden>
+          <label>DOI<input id="editDoi" autocomplete="off"></label>
+          <label>タイトル<textarea id="editTitle" rows="2" maxlength="1000"></textarea></label>
+          <label>著者（1行に1人）<textarea id="editAuthors" rows="3"></textarea></label>
+          <label>雑誌名<input id="editJournal"></label>
+          <div class="fields">
+            <label>年<input id="editYear" inputmode="numeric" maxlength="4"></label>
+            <label>巻<input id="editVolume"></label>
+            <label>号<input id="editIssue"></label>
+          </div>
+          <div class="fields">
+            <label>ページ / 論文番号<input id="editPages"></label>
+            <label>出版社<input id="editPublisher"></label>
+          </div>
+        </section>
+        <section id="batchPanel" hidden>
+          <div class="actions"><strong id="batchHeading"></strong><button class="link" id="selectAll">すべて選択</button></div>
+          <div id="batchRows"></div>
+        </section>
+        <section id="files" hidden>
+          <div class="file-row">
+            <label>本文PDF<select id="pdfCandidate"></select></label>
+            <button id="openPdf" type="button" class="link" disabled>開く</button>
+          </div>
+          <div class="file-row" id="supportingRow">
+            <label>補足資料（PDF）<select id="supportingCandidate"></select></label>
+            <button id="openSupporting" type="button" class="link" disabled>開く</button>
+          </div>
+        </section>
+        <section id="destination" hidden>
+          <div class="fields">
+            <label>コレクション<select id="collection"></select></label>
+            <label>タグ（カンマ区切り）<input id="tags" list="tagOptions" placeholder="選択または追加"></label>
+          </div>
+          <datalist id="tagOptions"></datalist>
+          <div id="tagList"></div>
+        </section>
+      </fieldset>
+      <div class="actions" id="editActions" hidden>
+        <button type="button" id="cancelEdit">キャンセル</button>
+        <button type="button" id="applyEdit" class="primary">変更を確認</button>
       </div>
-      <button id="openPdf" type="button" disabled>PDF候補を開く</button>
-      <button id="openApp" type="button">bunken アプリを開く</button>
-      <button id="logout" type="button">ログアウト</button>
+      <button id="save" class="primary" type="button" hidden>bunken に保存</button>
     </section>
 
-    <pre id="message" aria-live="polite"></pre>
+    <div id="message" role="status" aria-live="polite"></div>
+    <footer id="footer" hidden>
+      <button id="extract" class="link">ページ情報を更新</button>
+      <button id="openApp" class="link">bunken を開く</button>
+    </footer>
     <p id="versionLine" class="version-line"></p>
   </main>
   <script src="extractor.js"></script>
