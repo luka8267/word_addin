@@ -105,6 +105,15 @@
   const applyMergeButton = document.getElementById("apply-merge");
   const cancelMergeButton = document.getElementById("cancel-merge");
   let pendingMerge = null;
+  const previewButton = document.getElementById("preview-bibliography");
+  const updateReview = document.getElementById("update-review");
+  const reviewFeedback = document.getElementById("review-feedback");
+  const reviewContent = document.getElementById("review-content");
+  const applyPreviewButton = document.getElementById("apply-preview");
+  const cancelPreviewButton = document.getElementById("cancel-preview");
+  const submissionButton = document.getElementById("submission-copy");
+  let pendingPreview = null;
+  const documentRevisions = new WeakMap();
   const documentCitationsMessage = document.getElementById("document-citations-message");
   const documentCitationsPanel = document.getElementById("document-citations-panel");
   const documentCitationsToggleButton = document.getElementById("document-citations-toggle-button");
@@ -331,7 +340,7 @@
 
   function renderAuthState() {
     const isAuthenticated = !!(state.auth && state.auth.accessToken);
-    if (!isAuthenticated) hideMergeReview();
+    if (!isAuthenticated) clearReviews();
     authCard.classList.toggle("hidden", isAuthenticated);
     appCard.classList.toggle("hidden", !isAuthenticated);
     searchCard.classList.toggle("hidden", !isAuthenticated);
@@ -346,9 +355,14 @@
     updateDisabledState();
   }
 
+  function hasPendingReview() {
+    return !!pendingMerge || !!pendingPreview;
+  }
+
   function updateDisabledState() {
     const authenticated = !!(state.auth && state.auth.accessToken);
     const disabled = !state.isReady || state.isBusy || !authenticated;
+    const editingDisabled = disabled || hasPendingReview();
 
     emailInput.disabled = state.isBusy || !state.isReady;
     passwordInput.disabled = state.isBusy || !state.isReady;
@@ -361,26 +375,35 @@
     refreshPapersButton.disabled = !state.isReady || state.isBusy || !authenticated;
     libraryToggleButton.disabled = !state.isReady || state.isBusy || !authenticated;
     documentCitationsToggleButton.disabled = !state.isReady || state.isBusy || !authenticated;
-    styleSelect.disabled = disabled;
-    customStyleInput.disabled = disabled;
-    newStyleButton.disabled = disabled;
-    editStyleButton.disabled = disabled || !getCustomStyle(getCurrentStyle());
-    [saveStyleButton, cancelStyleButton, styleNameInput, styleKindSelect, styleCitationTemplate, styleBibliographyTemplate].forEach(function (element) {
+    styleSelect.disabled = editingDisabled;
+    customStyleInput.disabled = editingDisabled;
+    newStyleButton.disabled = editingDisabled;
+    editStyleButton.disabled = editingDisabled || !getCustomStyle(getCurrentStyle());
+    [cancelStyleButton, styleNameInput, styleKindSelect, styleCitationTemplate, styleBibliographyTemplate].forEach(function (element) {
       element.disabled = disabled;
     });
+    saveStyleButton.disabled = editingDisabled;
     styleSuperscript.disabled = disabled || styleKindSelect.value !== "numeric";
-    locatorInput.disabled = disabled;
-    insertCitationButton.disabled = disabled || !state.selectedPaper;
+    locatorInput.disabled = editingDisabled;
+    insertCitationButton.disabled = editingDisabled || !state.selectedPaper;
     loadSelectedCitationButton.disabled = disabled;
-    saveCitationLocatorButton.disabled = disabled || !state.editingCitationControlId;
-    addPaperToCitationButton.disabled = disabled || !state.editingCitationControlId || !state.selectedPaper;
-    deleteCitationButton.disabled = disabled || !state.editingCitationControlId;
-    refreshBibliographyButton.disabled = disabled;
-    applyMergeButton.disabled = disabled;
+    saveCitationLocatorButton.disabled = editingDisabled || !state.editingCitationControlId;
+    addPaperToCitationButton.disabled = editingDisabled || !state.editingCitationControlId || !state.selectedPaper;
+    deleteCitationButton.disabled = editingDisabled || !state.editingCitationControlId;
+    refreshBibliographyButton.disabled = editingDisabled;
+    previewButton.disabled = disabled;
+    applyMergeButton.disabled = disabled || !pendingMerge ||
+      pendingMerge.missing.some(id => !pendingMerge.choices.has(id));
     cancelMergeButton.disabled = disabled;
-    refreshDocumentCitationsButton.disabled = disabled;
+    mergeReview.querySelectorAll("form input, form button, .paper-item").forEach(element => {
+      element.disabled = disabled;
+    });
+    applyPreviewButton.disabled = disabled || !pendingPreview;
+    cancelPreviewButton.disabled = disabled;
+    submissionButton.disabled = editingDisabled;
+    refreshDocumentCitationsButton.disabled = editingDisabled;
     checkDocumentCitationsButton.disabled = disabled;
-    repairDocumentCitationsButton.disabled = disabled || state.documentSyncIssues.length === 0;
+    repairDocumentCitationsButton.disabled = editingDisabled || state.documentSyncIssues.length === 0;
   }
 
   function addPaperIdToCitation(citation, paperId) {
@@ -395,6 +418,7 @@
   }
 
   async function insertSelectedPaperCitation(paper) {
+    if (state.isBusy || hasPendingReview()) return;
     if (!paper) {
       setStatus("先に文献を選んでください。");
       return;
@@ -404,18 +428,29 @@
     try {
       const documentState = await loadDocumentState();
       documentState.style = getCurrentStyle();
-      const existingControls = new Set(await getCitationControlIdsInDocument());
-      assertRecognizedCitationControls(existingControls, mapCitationsByControlId(documentState.citations));
+      const view = await readDocumentView();
+      const existingControls = new Set(view.citations.map(item => item.id));
+      checkForConflicts(documentState, view);
       const existingPaperIds = documentState.citations
         .filter((citation) => existingControls.has(String(citation.controlId)))
         .flatMap((citation) => citation.paperIds);
-      await formatCompleteBibliography([...new Set([...existingPaperIds, String(paper.id)])], documentState.style);
+      try {
+        await formatCompleteBibliography([...new Set([...existingPaperIds, String(paper.id)])], documentState.style);
+      } catch (error) {
+        describeMissing(error, documentState, view);
+        throw error;
+      }
+      rememberTitle(documentState, paper);
+      await assertSettingsUnchanged(documentState);
       await Word.run(async function (context) {
         const selection = context.document.getSelection();
         const parentControl = selection.parentContentControlOrNullObject;
         context.load(parentControl, "id,tag");
-        await context.sync();
-
+        const current = await readView(context);
+        if (JSON.stringify(current) !== JSON.stringify(view)) throw documentChanged();
+        if (!parentControl.isNullObject && view.bibliographies.some(b => b.id === String(parentControl.id))) {
+          throw new Error("参考文献欄には挿入できません。本文にカーソルを移してください。");
+        }
         if (!parentControl.isNullObject && parentControl.tag === CITATION_TAG) {
           const citation = documentState.citations.find(function (item) {
             return String(item.controlId) === String(parentControl.id);
@@ -482,13 +517,13 @@
     return normalizeChemicalBondText(text);
   }
 
-  function renderPaperList(container, papers) {
+  function renderPaperList(container, papers, chooseRepair) {
     container.innerHTML = "";
     for (const paper of papers) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "paper-item";
-      if (state.selectedPaper && state.selectedPaper.id === paper.id) {
+      if (!chooseRepair && state.selectedPaper && state.selectedPaper.id === paper.id) {
         button.classList.add("selected");
       }
       button.innerHTML = `
@@ -507,6 +542,11 @@
       }
       if (paper.journal) {
         nodes[3].appendChild(createPill("雑誌", "normal"));
+      }
+      if (chooseRepair) {
+        button.addEventListener("click", () => chooseRepair(paper));
+        container.appendChild(button);
+        continue;
       }
       button.addEventListener("click", function () {
         state.selectedPaper = paper;
@@ -604,6 +644,11 @@
     return null;
   }
 
+  function rememberTitle(doc, paper) {
+    if (!paper?.id || !paper.title) return;
+    doc.paperTitles = { ...doc.paperTitles, [paper.id]: paperTitleText(paper.title) };
+  }
+
   function paperLabelForId(paperId) {
     const paper = findKnownPaper(paperId);
     if (!paper) {
@@ -654,6 +699,7 @@
       citationEditItems.appendChild(locatorHint);
     }
     const numeric = isNumericStyle(citation.style || getCurrentStyle());
+    const editingDisabled = state.isBusy || hasPendingReview();
     const rows = (citation.paperIds || []).map(function (paperId, index) {
       return { paperId, index, referenceNumber: (citation.referenceNumbers || [])[index] };
     });
@@ -679,7 +725,7 @@
       upButton.type = "button";
       upButton.className = "toggle-button";
       upButton.textContent = "上";
-      upButton.disabled = index === 0 || state.isBusy;
+      upButton.disabled = index === 0 || editingDisabled;
       upButton.addEventListener("click", async function () {
         setBusy(true);
         setStatus("引用内の文献順序を変更しています。");
@@ -697,7 +743,7 @@
       downButton.type = "button";
       downButton.className = "toggle-button";
       downButton.textContent = "下";
-      downButton.disabled = index === (citation.paperIds || []).length - 1 || state.isBusy;
+      downButton.disabled = index === (citation.paperIds || []).length - 1 || editingDisabled;
       downButton.addEventListener("click", async function () {
         setBusy(true);
         setStatus("引用内の文献順序を変更しています。");
@@ -716,7 +762,7 @@
       removeButton.className = "toggle-button";
       removeButton.textContent = "引用から外す";
       removeButton.setAttribute("aria-label", `${numberLabel}${title}を引用から外す`);
-      removeButton.disabled = state.isBusy || rows.length <= 1;
+      removeButton.disabled = editingDisabled || rows.length <= 1;
       removeButton.addEventListener("click", async function () {
         setBusy(true);
         setStatus("引用から文献を外しています。");
@@ -1037,9 +1083,10 @@
       return;
     }
 
-    const result = await applyCitationEdit(function (citation) {
+    const result = await applyCitationEdit(function (citation, doc) {
       const beforeCount = Array.isArray(citation.paperIds) ? citation.paperIds.length : 0;
       addPaperIdToCitation(citation, state.selectedPaper.id);
+      rememberTitle(doc, state.selectedPaper);
       const afterCount = Array.isArray(citation.paperIds) ? citation.paperIds.length : 0;
       if (beforeCount === afterCount) {
         return false;
@@ -1098,20 +1145,6 @@
 
     const documentState = await loadDocumentState();
     const prepared = await prepareBibliographyRefresh(documentState, controlId);
-
-    await Word.run(async function (context) {
-      const controls = context.document.contentControls;
-      context.load(controls, "items/id,items/tag");
-      await context.sync();
-      const control = controls.items.find(function (item) {
-        return item.tag === CITATION_TAG && String(item.id) === controlId;
-      });
-      if (!control) {
-        throw new Error("削除対象の引用が見つかりません。更新を中止しました。");
-      }
-      control.delete(false);
-      await context.sync();
-    });
 
     await updateBibliographyFromState(documentState, prepared);
     await loadDocumentCitationSummary(documentState);
@@ -1188,7 +1221,6 @@
       const payload = await response.json().catch(() => null);
       if (response.status === 409 && Array.isArray(payload?.missingPaperIds) && payload.missingPaperIds.length) {
         const error = missingCitationPapersError(payload.missingPaperIds);
-        error.missingIds = payload.missingPaperIds;
         error.targets = payload.mergeTargets || [];
         throw error;
       }
@@ -1569,7 +1601,9 @@
     const uniqueIds = [...new Set(paperIds.map(String))];
     const ids = uniqueIds.slice(0, 10).join(", ");
     const remaining = uniqueIds.length > 10 ? `、ほか${uniqueIds.length - 10}件` : "";
-    return new Error(`取得できない引用文献があります（文献ID: ${ids}${remaining}）。Bunkenの文献を確認してから再試行してください。`);
+    const error = new Error(`取得できない引用文献があります（文献ID: ${ids}${remaining}）。`);
+    error.missingIds = uniqueIds;
+    return error;
   }
 
   async function formatCompleteBibliography(paperIds, style) {
@@ -1580,6 +1614,7 @@
       if (missing.length) throw missingCitationPapersError(missing);
     }
     if (!Array.isArray(result.entries) || result.entries.length !== paperIds.length ||
+        result.entries.some(entry => typeof entry !== "string" || !entry.trim()) ||
         (result.paperIds != null && (!Array.isArray(result.paperIds) ||
           result.paperIds.length !== paperIds.length ||
           result.paperIds.some((id, i) => String(id) !== String(paperIds[i]))))) {
@@ -1602,42 +1637,139 @@
     }
   }
 
-  async function prepareCitationRefresh(documentState, removeControlId = "") {
-    const activeStyle = normalizeStyleName(documentState.style || getCurrentStyle());
-    let orderedPaperIds = [];
-    let nextCitations = [];
+  function isBibliography(item) {
+    return item.tag === BIBLIOGRAPHY_TAG || (!item.tag && item.title === "bunken bibliography");
+  }
 
-    await Word.run(async function (context) {
-      const controls = context.document.contentControls;
-      context.load(controls, "items/id,items/tag");
-      await context.sync();
+  async function readView(context) {
+    const { contentControls, body } = context.document;
+    context.load(contentControls, "items/id,items/tag,items/title,items/text,items/cannotEdit,items/cannotDelete");
+    if (body) context.load(body, "text");
+    await context.sync();
 
-      const citationsByControlId = mapCitationsByControlId(documentState.citations);
-      const controlsInOrder = controls.items.filter(function (item) { return item.tag === CITATION_TAG; });
-      const controlIds = controlsInOrder.map((control) => String(control.id));
-      assertRecognizedCitationControls(controlIds, citationsByControlId);
-      if (removeControlId && !controlIds.includes(removeControlId)) {
-        throw new Error("削除対象の引用が見つかりません。更新を中止しました。");
+    // Never keep Word proxies across runs. Compare the actual text as well as IDs and order.
+    const describe = control => ({
+      id: String(control.id), tag: control.tag, title: control.title, text: control.text || "",
+      cannotEdit: !!control.cannotEdit, cannotDelete: !!control.cannotDelete,
+    });
+    return {
+      bodyText: body?.text || "",
+      citations: contentControls.items.filter(item => item.tag === CITATION_TAG).map(describe),
+      bibliographies: contentControls.items.filter(isBibliography).map(describe),
+    };
+  }
+
+  function readDocumentView() {
+    return Word.run(readView);
+  }
+
+  function inspectDocument(doc, view) {
+    const blocked = [];
+    const warnings = [];
+    const records = mapCitationsByControlId(doc.citations);
+    const visible = new Set(view.citations.map(item => item.id));
+    const citationIds = new Set(doc.citations.map(c => String(c.citationId)));
+    if (visible.size !== view.citations.length || records.size !== doc.citations.length ||
+        citationIds.size !== doc.citations.length) {
+      blocked.push("引用 ID または引用記録が重複しています。");
+    }
+    const orphaned = doc.citations.filter(c => !visible.has(String(c.controlId)));
+    if (orphaned.length) warnings.push(`本文から削除された引用記録 ${orphaned.length} 件を除外します。`);
+    const recordedOrder = doc.citations.filter(c => visible.has(String(c.controlId)));
+    const reordered = recordedOrder.some((c, i) => String(c.controlId) !== view.citations[i]?.id);
+    view.citations.forEach((control, i) => {
+      const citation = records.get(control.id);
+      const location = `本文の引用 ${i + 1}（${control.text || "空欄"}）`;
+      if (!citation?.paperIds.length || citation.paperIds.some(id => !id.trim())) {
+        blocked.push(`${location}: 読み取れない引用です。引用を挿入したアドインで確認してください。`);
+        return;
       }
-      const seenPaperIds = new Map();
+      if (control.cannotEdit) blocked.push(`${location}: 編集がロックされています。`);
+      if (new Set(citation.paperIds).size !== citation.paperIds.length) {
+        warnings.push(`${location}: 同じ引用内の重複文献をまとめます。`);
+      }
+      if (citation.renderedText && citation.renderedText !== control.text) {
+        warnings.push(`${location}: 保存後に本文の表示が変更されています。`);
+      }
+    });
+    if (view.bibliographies.length > 1) blocked.push("参考文献欄が重複しています。1 つに整理してください。");
+    if (view.bibliographies.some(item => item.cannotDelete || item.cannotEdit)) {
+      blocked.push("参考文献欄がロックされています。");
+    }
+    const bibliography = view.bibliographies[0];
+    if (bibliography && doc.bibliographyControlId != null && String(doc.bibliographyControlId) !== bibliography.id) {
+      blocked.push("参考文献欄の ID が保存記録と一致しません。");
+    }
+    return { blocked, warnings, reordered };
+  }
 
-      controlsInOrder.forEach(function (control) {
-        if (String(control.id) === removeControlId) return;
-        const citation = citationsByControlId.get(String(control.id));
-        const referenceNumbers = citation.paperIds.map(function (paperId) {
-          if (!seenPaperIds.has(paperId)) {
-            seenPaperIds.set(paperId, seenPaperIds.size + 1);
-            orderedPaperIds.push(paperId);
-          }
-          return seenPaperIds.get(paperId);
+  function missingDetails(id, doc, view, targets) {
+    const target = Array.isArray(targets) && targets.find(t => t?.from === id);
+    const title = paperTitleText(target?.fromTitle || findKnownPaper(id)?.title || doc.paperTitles?.[id]);
+    const records = mapCitationsByControlId(doc.citations);
+    const locations = [];
+    let oldEntry = "";
+    view.citations.forEach((control, i) => {
+      const citation = records.get(control.id);
+      if (!citation?.paperIds.includes(id)) return;
+      if (!title && !oldEntry && view.bibliographies.length === 1) {
+        const index = citation.paperIds.indexOf(id);
+        const number = citation.referenceNumbers[index] || (index === 0 && citation.referenceNumber);
+        const lines = bibliographyLines(view.bibliographies[0].text).filter(line => {
+          const match = line.match(/^(?:\[(\d+)\]|(\d+)[.)])\s*/);
+          return match && Number(match[1] || match[2]) === Number(number);
         });
-        nextCitations.push(Object.assign({}, citation, {
-          style: activeStyle,
-          referenceNumber: referenceNumbers[0] || null,
-          referenceNumbers,
-          renderedText: "",
-        }));
+        if (lines.length === 1) oldEntry = lines[0];
+      }
+      const label = [`本文の引用 ${i + 1}`, control.text, citation.locator].filter(Boolean).join(" / ");
+      const synced = state.documentCitations.find(c => String(c.controlId) === control.id);
+      const snippet = formatCitationContextSnippet({
+        ...citation, contextText: citation.contextText || synced?.contextText,
       });
+      locations.push([label, snippet].filter(Boolean).join("\n"));
+    });
+    return { title, locations, oldEntry };
+  }
+
+  function describeMissing(error, doc, view) {
+    if (!error.missingIds?.length || error.details) return;
+    error.details = new Map(error.missingIds.map(id => [id, missingDetails(id, doc, view, error.targets)]));
+    const { title, locations, oldEntry } = error.details.get(error.missingIds[0]);
+    error.message += [title || oldEntry, locations[0], "「整合性を確認」で引用先を確認してください。"].filter(Boolean).join(" ");
+  }
+
+  function checkForConflicts(doc, view, reviewed = false) {
+    const { blocked, warnings } = inspectDocument(doc, view);
+    if (blocked.length) throw new Error(blocked.join("\n"));
+    if (!reviewed && warnings.length) {
+      throw new Error(warnings.join(" ") + "「整合性を確認」で更新内容を確認してください。");
+    }
+  }
+
+  async function prepareCitationRefresh(documentState, removeControlId = "", view, reviewed = false) {
+    view = view || await readDocumentView();
+    checkForConflicts(documentState, view, reviewed);
+    const activeStyle = normalizeStyleName(documentState.style || getCurrentStyle());
+    const orderedPaperIds = [];
+    const nextById = mapCitationsByControlId(documentState.citations);
+    const seenPaperIds = new Map();
+    if (removeControlId && !view.citations.some(c => c.id === removeControlId && !c.cannotDelete)) {
+      throw new Error("削除対象の引用が見つからないか、ロックされています。更新を中止しました。");
+    }
+    let nextCitations = view.citations.filter(c => c.id !== removeControlId).map(control => {
+      const citation = nextById.get(control.id);
+      const paperIds = [...new Set(citation.paperIds)];
+      const referenceNumbers = paperIds.map(paperId => {
+        if (!seenPaperIds.has(paperId)) {
+          seenPaperIds.set(paperId, seenPaperIds.size + 1);
+          orderedPaperIds.push(paperId);
+        }
+        return seenPaperIds.get(paperId);
+      });
+      return {
+        ...citation, paperIds, style: activeStyle,
+        referenceNumber: referenceNumbers[0], referenceNumbers, renderedText: "",
+      };
     });
 
     if (isNumericStyle(activeStyle) && !getCustomStyle(activeStyle)) {
@@ -1671,7 +1803,7 @@
       const renderedItems = response.items;
       if (!Array.isArray(renderedItems) || renderedItems.length !== flatItems.length ||
           renderedItems.some((item, i) => String(item?.paperId) !== String(flatItems[i].paperId) ||
-            typeof item?.renderedText !== "string")) {
+            typeof item?.renderedText !== "string" || !item.renderedText.trim())) {
         throw new Error("文献の取得結果が本文引用と一致しないため、更新を中止しました。");
       }
       const renderedByCitation = new Map();
@@ -1691,42 +1823,83 @@
       });
     }
 
-    return { activeStyle, orderedPaperIds, citations: nextCitations };
+    return { activeStyle, orderedPaperIds, citations: nextCitations, view, removeControlId };
   }
 
-  async function applyCitationRefresh(documentState, numbering) {
-    const { activeStyle, citations: nextCitations } = numbering;
-    await Word.run(async function (context) {
-      const controls = context.document.contentControls;
-      context.load(controls, "items/id,items/tag");
-      await context.sync();
+  function documentChanged() {
+    return new Error("文書または候補が変わりました。もう一度「整合性を確認」を実行してください。");
+  }
 
-      const controlsById = new Map();
-      controls.items.forEach(function (control) {
-        controlsById.set(String(control.id), control);
-      });
-      nextCitations.forEach(function (citation) {
-        const control = controlsById.get(String(citation.controlId));
-        if (control) {
-          applyCitationFormatting(control, citation.renderedText, activeStyle);
-        }
-      });
+  async function assertSettingsUnchanged(doc) {
+    if (documentRevisions.get(doc) !== revisionOf(await readDocumentSettings())) throw documentChanged();
+  }
+
+  function bibliographyEntries(numbering, bibliography) {
+    return isNumericStyle(numbering.activeStyle) && !getCustomStyle(numbering.activeStyle)
+      ? numberBibliographyEntries(bibliography.entries, numbering.activeStyle)
+      : bibliography.entries;
+  }
+
+  async function applyCitationRefresh(documentState, numbering, bibliography) {
+    const { activeStyle, citations: nextCitations, view, removeControlId } = numbering;
+    const html = bibliography && buildBibliographyHtml(bibliography.title, bibliographyEntries(numbering, bibliography));
+    await assertSettingsUnchanged(documentState);
+    await Word.run(async function (context) {
+      const bodyEnd = bibliography && context.document.body.getRange(Word.RangeLocation.end);
+      if (bodyEnd) bodyEnd.load("font/name,font/size");
+      const current = await readView(context);
+      if (JSON.stringify(current) !== JSON.stringify(view)) throw documentChanged();
+      const controls = context.document.contentControls.items;
+      const byId = new Map(controls.filter(c => c.tag === CITATION_TAG).map(c => [String(c.id), c]));
+
+      // Issue all edits in one batch, only after every lookup and the last document check.
+      if (removeControlId) byId.get(removeControlId).delete(false);
+      for (const citation of nextCitations) {
+        applyCitationFormatting(byId.get(String(citation.controlId)), citation.renderedText, activeStyle);
+      }
+      let control;
+      if (bibliography) {
+        const bibliographyFontName = bodyEnd.font.name;
+        const bibliographyFontSize = bodyEnd.font.size;
+        controls.filter(isBibliography).forEach(item => item.delete(false));
+        control = context.document.body.getRange(Word.RangeLocation.end).insertContentControl();
+        control.tag = BIBLIOGRAPHY_TAG;
+        control.title = "bunken bibliography";
+        control.insertHtml(html, Word.InsertLocation.replace);
+        const bibliographyRange = control.getRange();
+        if (bibliographyFontName) bibliographyRange.font.name = bibliographyFontName;
+        if (bibliographyFontSize) bibliographyRange.font.size = bibliographyFontSize;
+        context.load(control, "id");
+      }
       await context.sync();
+      if (control) documentState.bibliographyControlId = control.id;
     });
 
     documentState.citations = nextCitations;
-    documentState.citations = await collectCitationContextTexts(documentState.citations);
+    try {
+      documentState.citations = await collectCitationContextTexts(nextCitations);
+    } catch {
+      // The text has already changed. Persist the new links even if paragraph reads fail.
+      numbering.contextUnavailable = true;
+    }
     documentState.documentTitle = getCurrentDocumentTitle();
     documentState.style = activeStyle;
     return numbering;
   }
 
-  async function refreshCitationsForStyle(documentState) {
-    const numbering = await prepareCitationRefresh(documentState);
-    if (numbering.orderedPaperIds.length && isNumericStyle(numbering.activeStyle) && !getCustomStyle(numbering.activeStyle)) {
-      await formatCompleteBibliography(numbering.orderedPaperIds, numbering.activeStyle);
+  async function refreshCitationsForStyle(documentState, requireNonEmpty = false) {
+    const view = await readDocumentView();
+    try {
+      const numbering = await prepareCitationRefresh(documentState, "", view);
+      if (requireNonEmpty) requireCitationsForRefresh(numbering);
+      if (numbering.orderedPaperIds.length && isNumericStyle(numbering.activeStyle) && !getCustomStyle(numbering.activeStyle)) {
+        await formatCompleteBibliography(numbering.orderedPaperIds, numbering.activeStyle);
+      }
+      return applyCitationRefresh(documentState, numbering);
+    } catch (error) {
+      describeMissing(error, documentState, view);
+      throw error;
     }
-    return applyCitationRefresh(documentState, numbering);
   }
 
   async function renumberDocumentCitations() {
@@ -1739,57 +1912,24 @@
     };
   }
 
-  async function prepareBibliographyRefresh(documentState, removeControlId = "") {
-    documentState.style = getCurrentStyle();
-    const numbering = await prepareCitationRefresh(documentState, removeControlId);
-    // Only explicit deletion of a recognized citation can intentionally leave no citations.
-    if (!removeControlId) requireCitationsForRefresh(numbering);
-    const bibliography = await formatCompleteBibliography(numbering.orderedPaperIds, numbering.activeStyle);
-    return { numbering, bibliography, explicitRemoval: Boolean(removeControlId) };
+  async function prepareBibliographyRefresh(documentState, removeControlId = "", view, reviewed = false) {
+    view = view || await readDocumentView();
+    try {
+      const doc = { ...documentState, style: getCurrentStyle() };
+      const numbering = await prepareCitationRefresh(doc, removeControlId, view, reviewed);
+      if (!removeControlId) requireCitationsForRefresh(numbering);
+      const bibliography = await formatCompleteBibliography(numbering.orderedPaperIds, numbering.activeStyle);
+      return { numbering, bibliography, explicitRemoval: Boolean(removeControlId) };
+    } catch (error) {
+      describeMissing(error, documentState, view);
+      throw error;
+    }
   }
 
   async function updateBibliographyFromState(documentState, prepared) {
     const { numbering, bibliography } = prepared || await prepareBibliographyRefresh(documentState);
-    const numberedEntries = isNumericStyle(documentState.style) && !getCustomStyle(documentState.style)
-      ? numberBibliographyEntries(bibliography.entries, documentState.style)
-      : (bibliography.entries || []);
-    const htmlContent = buildBibliographyHtml(bibliography.title, numberedEntries);
-    await applyCitationRefresh(documentState, numbering);
-
-    await Word.run(async function (context) {
-      const controls = context.document.contentControls;
-      context.load(controls, "items/id,items/tag,items/title");
-      await context.sync();
-
-      controls.items.forEach(function (item) {
-        if (item.tag === BIBLIOGRAPHY_TAG || item.title === "bunken bibliography") {
-          item.delete(false);
-        }
-      });
-      await context.sync();
-
-      const bodyEnd = context.document.body.getRange(Word.RangeLocation.end);
-      bodyEnd.load("font/name,font/size");
-      await context.sync();
-      const bibliographyFontName = bodyEnd.font && bodyEnd.font.name ? bodyEnd.font.name : "";
-      const bibliographyFontSize = bodyEnd.font && bodyEnd.font.size ? bodyEnd.font.size : null;
-
-      const control = bodyEnd.insertContentControl();
-      control.tag = BIBLIOGRAPHY_TAG;
-      control.title = "bunken bibliography";
-      control.insertHtml(htmlContent, Word.InsertLocation.replace);
-      const bibliographyRange = control.getRange();
-      if (bibliographyFontName) {
-        bibliographyRange.font.name = bibliographyFontName;
-      }
-      if (bibliographyFontSize) {
-        bibliographyRange.font.size = bibliographyFontSize;
-      }
-      context.load(control, "id");
-
-      await context.sync();
-      documentState.bibliographyControlId = control.id;
-    });
+    clearReviews();
+    await applyCitationRefresh(documentState, numbering, bibliography);
 
     const sync = await saveAndSyncDocumentState(documentState, prepared?.explicitRemoval === true);
     const contextCount = (documentState.citations || []).filter(function (citation) {
@@ -1799,22 +1939,33 @@
       orderedPaperIds: numbering.orderedPaperIds,
       bibliography,
       contextCount,
+      contextUnavailable: numbering.contextUnavailable,
       sync,
     };
   }
 
-  function loadDocumentState() {
+  function readDocumentSettings() {
     return new Promise(function (resolve, reject) {
       Office.context.document.settings.refreshAsync(function (result) {
         if (result.status !== Office.AsyncResultStatus.Succeeded) {
           reject(new Error("document settings refresh failed"));
           return;
         }
-        const documentState = normalizeDocumentState(Office.context.document.settings.get(DOCUMENT_STATE_KEY));
-        restoreCustomStyles(documentState);
-        resolve(documentState);
+        resolve(Office.context.document.settings.get(DOCUMENT_STATE_KEY));
       });
     });
+  }
+
+  function revisionOf(settings) {
+    return JSON.stringify([Office.context.document.url, settings]);
+  }
+
+  async function loadDocumentState() {
+    const raw = await readDocumentSettings();
+    const documentState = normalizeDocumentState(raw);
+    documentRevisions.set(documentState, revisionOf(raw));
+    restoreCustomStyles(documentState);
+    return documentState;
   }
 
   function saveDocumentState(nextState) {
@@ -1822,9 +1973,10 @@
       Office.context.document.settings.set(DOCUMENT_STATE_KEY, nextState);
       Office.context.document.settings.saveAsync(function (result) {
         if (result.status !== Office.AsyncResultStatus.Succeeded) {
-          reject(new Error("document settings save failed"));
+          reject(new Error("文書設定を保存できませんでした。本文と引用記録を確認してください。"));
           return;
         }
+        documentRevisions.set(nextState, revisionOf(nextState));
         resolve();
       });
     });
@@ -1895,8 +2047,15 @@
     if (!allowEmpty && !documentState.citations?.length) {
       throw new Error("引用が0件のため、同期記録を変更しませんでした。");
     }
+    if (documentRevisions.get(documentState) !== revisionOf(await readDocumentSettings())) {
+      throw new Error("操作中に文書設定が変わったため、設定を上書きせず同期を中止しました。本文と引用記録を確認してください。");
+    }
     documentState.wordDocumentId = documentState.wordDocumentId || buildWordDocumentId();
     documentState.documentTitle = getCurrentDocumentTitle();
+    const ids = new Set(documentState.citations.flatMap(citation => citation.paperIds));
+    documentState.paperTitles = Object.fromEntries(Array.from(ids, id => [
+      id, documentState.paperTitles?.[id] || paperTitleText(findKnownPaper(id)?.title),
+    ]).filter(([, title]) => typeof title === "string" && title));
     await saveDocumentState(documentState);
     try {
       return await syncDocumentCitations(documentState, allowEmpty);
@@ -1909,15 +2068,15 @@
     }
   }
 
-  async function searchPapers(query) {
+  async function searchPapers(query, useFilters = true) {
     const url = new URL("/api/addin/papers", API_BASE_URL);
     url.searchParams.set("q", query);
     const tagFilter = tagFilterInput.value.trim();
     const collectionFilter = collectionFilterInput.value.trim();
-    if (tagFilter) {
+    if (useFilters && tagFilter) {
       url.searchParams.set("tag", tagFilter);
     }
-    if (collectionFilter) {
+    if (useFilters && collectionFilter) {
       url.searchParams.set("collection", collectionFilter);
     }
     const response = await fetchJson(url.toString(), {
@@ -2252,14 +2411,9 @@
     setStatus("引用同期を修復しています。");
     try {
       const documentState = await loadDocumentState();
-      const numbering = await prepareCitationRefresh(documentState);
-      requireCitationsForRefresh(numbering);
-      // Validate the full set before any repair writes, including numeric citations.
-      if (isNumericStyle(numbering.activeStyle) && !getCustomStyle(numbering.activeStyle)) {
-        await formatCompleteBibliography(numbering.orderedPaperIds, numbering.activeStyle);
-      }
-      await applyCitationRefresh(documentState, numbering);
-      await saveAndSyncDocumentState(documentState);
+      await refreshCitationsForStyle(documentState, true);
+      const sync = await saveAndSyncDocumentState(documentState);
+      if (!sync?.synced) throw new Error("引用を更新しましたが、同期は未完了です。再試行してください。");
       await loadDocumentCitationSummary(documentState);
       state.hasLoadedDocumentCitations = true;
       const issues = await checkDocumentCitationSync(documentState);
@@ -2323,89 +2477,455 @@
     });
   }
 
-  function hideMergeReview() {
+  function clearReviews() {
     pendingMerge = null;
+    pendingPreview = null;
     mergeReview.classList.add("hidden");
+    updateReview.classList.add("hidden");
     document.getElementById("merge-targets").textContent = "";
+    document.getElementById("repair-items").replaceChildren();
+    reviewContent.replaceChildren();
+    reviewFeedback.textContent = "";
   }
 
-  function mergePlan(error, doc) {
-    if (!doc || !error.missingIds?.length || !Array.isArray(error.targets)) return null;
-    const ids = new Set(doc.citations.flatMap(c => c.paperIds));
-    if (error.targets.length !== error.missingIds.length || !error.missingIds.every(id =>
-      ids.has(id) && error.targets.filter(t => t.from === id && t.to && t.to !== id).length === 1)) return null;
-    return {
-      targets: error.targets,
-      documentId: doc.wordDocumentId,
-      citations: doc.citations.map(c => [c.controlId, c.paperIds, c.locator]),
-    };
+  function reviewLine(parent, text, className = "", tag = "p") {
+    const line = document.createElement(tag);
+    line.className = className;
+    line.textContent = text;
+    parent.appendChild(line);
+    return line;
   }
 
-  cancelMergeButton.addEventListener("click", () => {
-    hideMergeReview();
-    setStatus("文書を変更せずにキャンセルしました。");
-  });
+  async function reviewSource(previous) {
+    const doc = await loadDocumentState();
+    const view = await readDocumentView();
+    const style = getCurrentStyle();
+    const auth = state.auth;
+    if (previous && (auth !== previous.auth || style !== previous.style ||
+        documentRevisions.get(doc) !== documentRevisions.get(previous.doc) ||
+        JSON.stringify(view) !== JSON.stringify(previous.view))) {
+      throw documentChanged();
+    }
+    const inspection = inspectDocument(doc, view);
+    if (!view.citations.length) inspection.blocked.unshift("読み取れる引用が0件のため、更新を中止しました。");
+    return { doc, view, style, auth, inspection };
+  }
 
-  applyMergeButton.addEventListener("click", async () => {
-    if (!pendingMerge || state.isBusy) return;
-    const approved = pendingMerge;
-    hideMergeReview();
-    setBusy(true);
-    try {
-      const doc = await loadDocumentState();
-      let current = null;
+  function mergePlan(error, source) {
+    if (!error.missingIds?.length) return null;
+    const { doc, view } = source;
+    const records = mapCitationsByControlId(doc.citations);
+    const ids = new Set(view.citations.flatMap(c => records.get(c.id)?.paperIds || []));
+    const missing = error.missingIds;
+    if (missing.some(id => !ids.has(id))) return null;
+    const choices = new Map();
+    const targets = Array.isArray(error.targets) ? error.targets : [];
+    for (const id of missing) {
+      const matches = targets.filter(t => t?.from === id);
+      const target = matches[0];
+      if (matches.length === 1 && typeof target.to === "string" && target.to.trim() &&
+          !missing.includes(target.to)) {
+        choices.set(id, { id: target.to, title: target.toTitle || "", fromTitle: target.fromTitle || "" });
+      }
+    }
+    const history = JSON.stringify([missing, [...choices]]);
+    return { source, missing, choices, history, details: error.details, manual: choices.size < missing.length };
+  }
+
+  function repairLabel(paper) {
+    return [paperTitleText(paper.title), paper.authors, formatPaperMetadataLine(paper), `ID: ${paper.id}`]
+      .filter(Boolean).join(" / ");
+  }
+
+  function repairSearch(row, plan, id, label) {
+    const form = document.createElement("form");
+    const input = document.createElement("input");
+    input.type = "search";
+    input.placeholder = "タイトル、著者、DOI など";
+    input.setAttribute("aria-label", `${label} の修復先を検索`);
+    form.appendChild(input);
+    const button = reviewLine(form, "検索", "toggle-button", "button");
+    button.type = "submit";
+    row.appendChild(form);
+    const message = reviewLine(row, "修復先：未選択", "review-after");
+    const results = reviewLine(row, "", "list", "div");
+
+    input.addEventListener("input", () => {
+      plan.choices.delete(id);
+      message.textContent = "修復先：未選択";
+      results.replaceChildren();
+      updateDisabledState();
+    });
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (state.isBusy || pendingMerge !== plan) return;
+      const query = input.value.trim();
+      plan.choices.delete(id);
+      results.replaceChildren();
+      setBusy(true);
+      message.textContent = "検索中...";
       try {
-        await prepareBibliographyRefresh(doc);
+        const papers = await searchPapers(query, false);
+        if (pendingMerge !== plan || state.auth !== plan.source.auth) return;
+        const available = papers.filter(p => p?.id && !plan.missing.includes(String(p.id)));
+        message.textContent = available.length ? `修復先の候補：${available.length} 件` : "一致する文献はありません。";
+        renderPaperList(results, available, paper => {
+          if (state.isBusy || pendingMerge !== plan) return;
+          plan.choices.set(id, { id: String(paper.id), title: paper.title, query, label: repairLabel(paper) });
+          message.textContent = "修復先：" + repairLabel(paper);
+          results.replaceChildren();
+          updateDisabledState();
+        });
       } catch (error) {
-        current = mergePlan(error, doc);
-        if (!current) throw error;
+        message.textContent = error.message || "検索に失敗しました。";
+      } finally {
+        setBusy(false);
       }
-      if (JSON.stringify(approved) !== JSON.stringify(current)) {
-        throw new Error("文書または統合先が変わりました。もう一度参考文献を更新してください。");
+    });
+  }
+
+  async function showMergeReview(plan, error) {
+    clearReviews();
+    pendingMerge = plan;
+    const { doc, view } = plan.source;
+    const records = mapCitationsByControlId(doc.citations);
+    const affected = view.citations.map(c => records.get(c.id)).filter(c => c.paperIds.some(id => plan.missing.includes(id)));
+    try {
+      const live = await collectCitationContextTexts(affected);
+      const withContext = { ...doc, citations: live.map((c, i) => ({
+        ...c, contextText: c.contextText || affected[i].contextText,
+      })) };
+      for (const id of plan.missing) {
+        plan.details.set(id, missingDetails(id, withContext, view, error.targets));
       }
-      const replacements = new Map(current.targets.map(t => [t.from, t.to]));
-      for (const citation of doc.citations) {
-        citation.paperIds = [...new Set(citation.paperIds.map(id => replacements.get(id) || id))];
-      }
-      const result = await updateBibliographyFromState(doc);
-      updateEditingCitationFromDocumentState(doc);
-      await loadDocumentCitationSummary(doc);
-      setStatus(result.sync?.synced === false
-        ? "文書の引用先を変更しました。アプリへの同期は再試行してください。"
-        : "統合先に引用を変更し、参考文献を更新しました。");
+    } catch {
+      // Older Word hosts may not expose paragraph ranges. Keep the saved snippets.
+    }
+    const targets = document.getElementById("merge-targets");
+    targets.textContent = [...plan.choices].map(([id, target]) =>
+      (plan.details.get(id).title || id) + " → " + (paperTitleText(target.title) || target.id)).join("\n");
+    const items = document.getElementById("repair-items");
+    const warnings = reviewSummary(plan.source);
+    reviewLine(items, `本文引用 ${view.citations.length} 箇所 / 未解決 ${plan.missing.length} 件`, "message");
+    if (warnings.length) reviewLine(items, warnings.join("\n"), "review-warning");
+    for (const id of plan.missing) {
+      const { title, locations, oldEntry } = plan.details.get(id);
+      const row = reviewLine(items, "", "review-row", "div");
+      reviewLine(row, `変更元：${title || "タイトル不明"}（ID: ${id}）`, "citation-label");
+      if (oldEntry) reviewLine(row, "現在の参考文献欄：" + oldEntry, "review-before");
+      for (const location of locations) reviewLine(row, location, "review-before");
+      const choice = plan.choices.get(id);
+      if (choice) reviewLine(row, "統合先：" + repairLabel(choice), "review-after");
+      else repairSearch(row, plan, id, title || id);
+    }
+    applyMergeButton.textContent = plan.preview
+      ? "変更内容を確認" : "統合先に変更して参考文献を更新";
+    mergeReview.classList.remove("hidden");
+    setStatus(plan.manual ? error.message + " 修復先を検索して選んでください。" :
+      "統合先を確認してください。文書はまだ変更していません。");
+  }
+
+  async function prepareRepair(plan) {
+    const source = await reviewSource(plan.source);
+    const { doc, view } = source;
+    let current;
+    try {
+      await prepareBibliographyRefresh(doc, "", view, true);
     } catch (error) {
-      setStatus(error.message || "引用先を変更できませんでした。");
+      current = mergePlan(error, source);
+      if (!current) throw error;
+    }
+    if (current?.history !== plan.history) throw documentChanged();
+    const queries = new Map();
+    for (const id of plan.missing) {
+      const choice = plan.choices.get(id);
+      if (!choice) throw documentChanged();
+      if (choice.query !== undefined) {
+        if (!queries.has(choice.query)) queries.set(choice.query, await searchPapers(choice.query, false));
+        const matches = queries.get(choice.query).filter(p => String(p.id) === choice.id);
+        if (matches.length !== 1 || repairLabel(matches[0]) !== choice.label) throw documentChanged();
+      }
+      rememberTitle(doc, choice);
+    }
+    for (const citation of doc.citations) {
+      citation.paperIds = [...new Set(citation.paperIds.map(id => plan.choices.get(id)?.id || id))];
+    }
+    const prepared = await prepareBibliographyRefresh(doc, "", view, true);
+    if (!Array.isArray(prepared.bibliography.paperIds)) {
+      throw new Error("修復先の文献 ID を確認できないため、更新を中止しました。");
+    }
+    return { source, prepared, plan };
+  }
+
+  function bibliographyLines(text) {
+    return text.split(/\r\n?|\n|\v/).map(line => line.trim()).filter(Boolean);
+  }
+
+  function reviewSummary(source) {
+    const { view, inspection } = source;
+    const warnings = [...inspection.blocked, ...inspection.warnings];
+    if (inspection.reordered) warnings.push("保存された引用順と本文の順番が異なります。本文の初出順で振り直します。");
+    if (!view.bibliographies.length) warnings.push("参考文献欄がありません。");
+    for (const block of view.bibliographies) {
+      const lines = bibliographyLines(block.text).map(stripLeadingBibliographyNumber);
+      if (new Set(lines).size !== lines.length) warnings.push("参考文献欄に重複の可能性がある項目があります。");
+    }
+    return warnings;
+  }
+
+  function showPreview(source, prepared, plan = null) {
+    clearReviews();
+    const { view, doc } = source;
+    const warnings = reviewSummary(source);
+    const summary = reviewLine(reviewContent, "", "message");
+    const issues = reviewLine(reviewContent, "", "review-warning");
+    updateReview.classList.remove("hidden");
+    applyPreviewButton.classList.toggle("hidden", !prepared);
+    if (!prepared) {
+      summary.textContent = "未解決の項目があるため更新できません。";
+      issues.textContent = warnings.join("\n");
+      setStatus(warnings[0]);
+      return;
+    }
+    const { numbering, bibliography } = prepared;
+    const records = mapCitationsByControlId(doc.citations);
+    const before = view.bibliographies[0]?.text || "";
+    const after = [bibliography.title, ...bibliographyEntries(numbering, bibliography).map(entry =>
+      normalizeChemicalBondText(entry).replace(/<\/?(sub|sup)>/gi, ""))];
+    const oldLines = bibliographyLines(before);
+    if (view.bibliographies.length && oldLines.join("\n") !== after.join("\n")) {
+      warnings.push("参考文献の件数・内容または並びが更新後と異なります。");
+    }
+    if (plan) {
+      for (const id of plan.missing) {
+        const { title, locations, oldEntry } = plan.details.get(id);
+        const choice = plan.choices.get(id);
+        const row = reviewLine(reviewContent, "", "review-row", "div");
+        reviewLine(row, `変更元：${title || oldEntry || "タイトル不明"}（ID: ${id}）\n${locations.join("\n")}`, "review-before");
+        reviewLine(row, "修復先：" + (choice.label || repairLabel(choice)), "review-after");
+      }
+    }
+    let changed = 0;
+    let renumbered = 0;
+    const details = reviewLine(reviewContent, "", "", "details");
+    reviewLine(details, "本文引用（初出順）", "", "summary");
+    numbering.citations.forEach((citation, i) => {
+      const control = view.citations[i];
+      const record = records.get(control.id);
+      const oldNumbers = record.referenceNumbers.length ? record.referenceNumbers : [record.referenceNumber];
+      const newNumbers = citation.referenceNumbers;
+      if (oldNumbers.join() !== newNumbers.join()) renumbered++;
+      if (control.text !== citation.renderedText) changed++;
+      const row = reviewLine(details, "", "review-row", "div");
+      reviewLine(row, [`引用 ${i + 1}`, citation.locator].filter(Boolean).join(" / "), "citation-label");
+      reviewLine(row, `更新前：${control.text || "空欄"}`, "review-before");
+      reviewLine(row, `更新後：${citation.renderedText}（文献番号 ${newNumbers.join(", ")}）`, "review-after");
+    });
+    if (renumbered) warnings.push(`引用番号の変更：${renumbered} 箇所`);
+    if (changed) warnings.push(`本文の表示変更：${changed} 箇所`);
+    details.open = !!(changed || renumbered);
+    const refs = reviewLine(reviewContent, "", "", "details");
+    reviewLine(refs, "参考文献", "", "summary");
+    const row = reviewLine(refs, "", "review-row", "div");
+    reviewLine(row, "更新前：\n" + (before || "なし"), "review-before");
+    reviewLine(row, "更新後：\n" + after.join("\n"), "review-after");
+    refs.open = oldLines.join("\n") !== after.join("\n");
+    summary.textContent = `本文引用 ${view.citations.length} 箇所 / 参照文献 ${numbering.orderedPaperIds.length} 件 / 未解決 0 件`;
+    issues.textContent = warnings.join("\n") || "引用順・表示・参考文献は一致しています。";
+    applyPreviewButton.textContent = plan ? "この修復先に変更して更新" : "この内容で更新";
+    pendingPreview = { source, prepared, plan };
+    setStatus("更新前後を確認してください。文書はまだ変更していません。");
+  }
+
+  async function finishUpdate({ source, prepared, plan }) {
+    if (state.auth !== source.auth || source.style !== getCurrentStyle()) throw documentChanged();
+    const result = await updateBibliographyFromState(source.doc, prepared);
+    updateEditingCitationFromDocumentState(source.doc);
+    const action = plan ? (plan.manual ? "引用先を変更し、" : "統合先に引用を変更し、") : "";
+    const done = action + "参考文献を更新しました。";
+    if (result.sync?.synced === false) {
+      setStatus(done + "アプリへの同期は再試行してください。");
+      return;
+    }
+    try {
+      await loadDocumentCitationSummary(source.doc);
+      state.hasLoadedDocumentCitations = true;
+      setStatus(done + (result.contextUnavailable
+        ? "文脈の再取得に失敗しました。引用一覧を更新してください。"
+        : `引用文同期: ${result.contextCount}/${source.doc.citations.length}件`));
+    } catch {
+      setStatus(done + "引用一覧の再読み込みに失敗しました。");
+    }
+  }
+
+  async function runReview(action) {
+    if (state.isBusy || !state.auth?.accessToken) return;
+    setBusy(true);
+    setStatus("本文引用と参考文献を確認しています。");
+    try {
+      await action();
+    } catch (error) {
+      clearReviews();
+      setStatus(error.message || "引用と参考文献を確認できませんでした。");
     } finally {
       setBusy(false);
+      if (pendingMerge) document.getElementById("merge-heading").focus();
+      else if (!updateReview.classList.contains("hidden")) document.getElementById("review-heading").focus();
+      else {
+        reviewFeedback.textContent = status.textContent;
+        reviewFeedback.focus();
+      }
     }
-  });
+  }
 
-  refreshBibliographyButton.addEventListener("click", async function () {
-    hideMergeReview();
-    setBusy(true);
-    setStatus("参考文献を更新しています。");
-    let documentState;
+  async function startReview(preview) {
+    clearReviews();
+    const source = await reviewSource();
+    const { doc, view, inspection } = source;
+    if (inspection.blocked.length) return showPreview(source, null);
+    let prepared;
     try {
-      documentState = await loadDocumentState();
-      const result = await updateBibliographyFromState(documentState);
-      await loadDocumentCitationSummary(documentState);
-      state.hasLoadedDocumentCitations = true;
-      if (result.sync?.synced === false) {
-        setStatus("参考文献を更新しました。アプリへの同期は再試行してください。");
-        return;
-      }
-      setStatus(`参考文献を更新しました。引用文同期: ${result.contextCount}/${(documentState.citations || []).length}件`);
+      prepared = await prepareBibliographyRefresh(doc, "", view, true);
     } catch (error) {
-      pendingMerge = mergePlan(error, documentState);
-      if (pendingMerge) {
-        document.getElementById("merge-targets").textContent = pendingMerge.targets
-          .map(t => (t.fromTitle || t.from) + " → " + (t.toTitle || t.to)).join("\n");
-        mergeReview.classList.remove("hidden");
-        setStatus("統合先を確認してください。文書はまだ変更していません。");
-      } else {
-        setStatus(error && error.message ? error.message : "参考文献の更新に失敗しました。");
+      const plan = mergePlan(error, source);
+      if (!plan) throw error;
+      plan.preview = preview || plan.manual || !!inspection.warnings.length;
+      return showMergeReview(plan, error);
+    }
+    if (preview || inspection.warnings.length) return showPreview(source, prepared);
+    return finishUpdate({ source, prepared });
+  }
+
+  function cancelReview() {
+    clearReviews();
+    renderCitationEditPanel();
+    updateDisabledState();
+    setStatus("文書を変更せずにキャンセルしました。");
+    previewButton.focus();
+  }
+
+  cancelMergeButton.addEventListener("click", cancelReview);
+  cancelPreviewButton.addEventListener("click", cancelReview);
+  refreshBibliographyButton.addEventListener("click", () => runReview(() => startReview(false)));
+  previewButton.addEventListener("click", () => runReview(() => startReview(true)));
+
+  applyMergeButton.addEventListener("click", () => runReview(async () => {
+    const plan = pendingMerge;
+    clearReviews();
+    const result = await prepareRepair(plan);
+    if (plan.preview) {
+      showPreview(result.source, result.prepared, plan);
+    } else {
+      await finishUpdate(result);
+    }
+  }));
+
+  applyPreviewButton.addEventListener("click", () => runReview(async () => {
+    const approved = pendingPreview;
+    clearReviews();
+    const { plan } = approved;
+    let result;
+    if (plan) {
+      result = await prepareRepair(plan);
+    } else {
+      const source = await reviewSource(approved.source);
+      const prepared = await prepareBibliographyRefresh(source.doc, "", source.view, true);
+      result = { source, prepared };
+    }
+    const output = ({ numbering, bibliography }) => JSON.stringify([
+      numbering.orderedPaperIds, numbering.citations.map(c => c.renderedText), bibliography,
+    ]);
+    if (output(approved.prepared) !== output(result.prepared)) throw documentChanged();
+    await finishUpdate(result);
+  }));
+
+  function officeFileRequest(request, message) {
+    return new Promise((resolve, reject) => request(result => {
+      if (result.status === Office.AsyncResultStatus.Succeeded) resolve(result.value);
+      else reject(new Error(message));
+    }));
+  }
+
+  async function readCompressedDocument() {
+    const file = await officeFileRequest(callback => Office.context.document.getFileAsync(
+      Office.FileType.Compressed, { sliceSize: 1024 * 1024 }, callback
+    ), "文書を読み取れません。DOCX 形式で開いてください。");
+    try {
+      const bytes = new Uint8Array(file.size);
+      let offset = 0;
+      for (let i = 0; i < file.sliceCount; i++) {
+        const slice = await officeFileRequest(callback => file.getSliceAsync(i, callback), "文書の読み取りに失敗しました。");
+        if (slice.index !== i || !slice.data?.length || slice.data.length > bytes.length - offset) {
+          throw new Error("文書のデータが不完全です。");
+        }
+        bytes.set(slice.data, offset);
+        offset += slice.data.length;
       }
+      if (!offset || offset !== bytes.length) throw new Error("文書のデータが不完全です。");
+      // A multiple of three avoids Base64 padding between chunks.
+      const chunks = [];
+      for (let i = 0; i < bytes.length; i += 24576) {
+        chunks.push(btoa(String.fromCharCode(...bytes.subarray(i, i + 24576))));
+      }
+      return chunks.join("");
     } finally {
+      await officeFileRequest(callback => file.closeAsync(callback), "読み取り用ファイルを閉じられませんでした。");
+    }
+  }
+
+  async function createSubmissionCopy() {
+    if (!Office.context.requirements?.isSetSupported("WordApiHiddenDocument", "1.4") ||
+        !Office.context.document.getFileAsync || !Office.FileType?.Compressed) {
+      throw new Error("投稿用の別文書には対応する Windows 版または Mac 版 Word が必要です。");
+    }
+    const base64 = await readCompressedDocument();
+    return Word.run(async context => {
+      const copy = context.application.createDocument(base64);
+      await context.sync();
+      if (!copy || copy === context.document || copy.contentControls === context.document.contentControls ||
+          copy.settings === context.document.settings) throw new Error("別文書を確認できません。");
+
+      const isLink = item => item.tag === CITATION_TAG || isBibliography(item);
+      const readCopy = async () => {
+        const controls = copy.contentControls;
+        const setting = copy.settings.getItemOrNullObject(DOCUMENT_STATE_KEY);
+        context.load(controls, "items/id,items/tag,items/title,items/text,items/cannotDelete");
+        context.load(copy.body, "text");
+        await context.sync();
+        const others = controls.items.filter(item => !isLink(item)).map(c => [c.id, c.tag, c.title, c.text]);
+        return {
+          links: controls.items.filter(isLink), setting,
+          preserved: JSON.stringify([copy.body.text, others]),
+        };
+      };
+      const before = await readCopy();
+      if (!before.links.length) throw new Error("解除できる bunken の引用・参考文献がありません。");
+      if (before.links.some(c => c.cannotDelete)) throw new Error("ロックされた引用・参考文献があります。");
+      for (const control of before.links) control.delete(true);
+      if (!before.setting.isNullObject) before.setting.delete();
+      await context.sync();
+      const after = await readCopy();
+      if (after.links.length || !after.setting.isNullObject || before.preserved !== after.preserved) {
+        throw new Error("リンクの解除または文書内容の保持を確認できません。");
+      }
+      copy.open();
+      await context.sync();
+      return before.links.length;
+    });
+  }
+
+  submissionButton.addEventListener("click", async () => {
+    if (state.isBusy || hasPendingReview()) return;
+    setBusy(true);
+    const message = document.getElementById("submission-message");
+    message.textContent = "投稿用の別文書を作成しています。";
+    try {
+      const count = await createSubmissionCopy();
+      message.textContent = `別文書で ${count} 件のリンクを解除しました。開いた文書を別名で保存してください。`;
+    } catch (error) {
+      message.textContent = `別文書を作成できませんでした。${error.message} 原本は変更していません。`;
+    } finally {
+      setStatus(message.textContent);
       setBusy(false);
     }
   });

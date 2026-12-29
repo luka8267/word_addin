@@ -93,6 +93,9 @@
       }
       .message, .status { margin: 10px 0 12px; font-size: 12px; color: var(--muted); }
       .status {
+        overflow-wrap: anywhere;
+        max-height: 30vh;
+        overflow-y: auto;
         position: sticky;
         bottom: 0;
         z-index: 9;
@@ -189,6 +192,20 @@
       .style-editor input[type="checkbox"] { width: auto; margin-right: 6px; }
       .style-preview { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
       .style-help { overflow-wrap: anywhere; }
+      .review { margin: 10px 0; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+      .review-row { border-top: 1px solid var(--line); padding: 8px 0; }
+      .review-row p { margin: 4px 0; white-space: pre-wrap; }
+      .review-before { color: var(--muted); }
+      .review-after { color: var(--primary); }
+      .review-warning { color: #854d0e; white-space: pre-line; }
+      #review-feedback { overflow-wrap: anywhere; white-space: pre-line; }
+      #review-feedback:empty { display: none; }
+      .review .list { max-height: 230px; overflow-y: auto; }
+      .review form { display: flex; gap: 6px; margin: 8px 0; }
+      .review form input { min-width: 0; margin: 0; }
+      .review form button { width: auto; flex-shrink: 0; }
+      #bibliography-card .button + .button { margin-top: 6px; }
+      #submission-copy { margin-top: 10px; }
       details > summary { cursor: pointer; font-size: 12px; margin: 8px 0; }
     </style>
   </head>
@@ -326,13 +343,24 @@
       <section id="bibliography-card" class="card hidden">
         <h2>参考文献</h2>
         <p class="message">文書内の引用をもとに、末尾の参考文献ブロックを更新します。</p>
+        <button id="preview-bibliography" class="button ghost" type="button">整合性を確認・更新をプレビュー</button>
         <button id="refresh-bibliography-button" class="button secondary">参考文献を更新</button>
-        <section id="merge-review" class="hidden" aria-live="polite">
-          <p class="message">統合された文献があります。引用先の変更を確認してください。</p>
+        <p id="review-feedback" class="message" tabindex="-1"></p>
+        <section id="merge-review" class="review hidden" aria-labelledby="merge-heading">
+          <h3 id="merge-heading" class="edit-title" tabindex="-1">未解決の引用</h3>
           <div id="merge-targets" class="message" style="overflow-wrap:anywhere;white-space:pre-line"></div>
+          <div id="repair-items"></div>
           <button id="apply-merge" class="button primary" type="button">統合先に変更して参考文献を更新</button>
           <button id="cancel-merge" class="button ghost" type="button">キャンセル</button>
         </section>
+        <section id="update-review" class="review hidden" aria-labelledby="review-heading">
+          <h3 id="review-heading" class="edit-title" tabindex="-1">更新のプレビュー</h3>
+          <div id="review-content"></div>
+          <button id="apply-preview" class="button primary" type="button">この内容で更新</button>
+          <button id="cancel-preview" class="button ghost" type="button">閉じる</button>
+        </section>
+        <button id="submission-copy" class="button ghost" type="button">投稿用の別文書を作成</button>
+        <p id="submission-message" class="message">現在の表示を保ち、別文書の bunken のリンクだけを解除します。</p>
       </section>
 
       <section id="document-citations-card" class="card hidden">
@@ -354,8 +382,8 @@
         </div>
       </section>
 
-      <footer id="status" class="status">Word と接続中です。</footer>
+      <footer id="status" class="status" role="status" aria-live="polite">Word と接続中です。</footer>
     </main>
-    <script src="./taskpane.js?v=merge-review-v1"></script>
+    <script src="./taskpane.js?v=document-review-v1"></script>
   </body>
 </html>

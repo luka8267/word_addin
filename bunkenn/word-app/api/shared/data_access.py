@@ -35,9 +35,10 @@ DEBUG_ENDPOINTS_ENABLED = os.getenv("BUNKEN_ENABLE_DEBUG_ENDPOINTS", "").lower()
     "yes",
 }
 SAMPLE_DATA_PATH = Path(__file__).resolve().with_name("sample_papers.json")
-PAPER_SELECT_COLUMNS = "id,title,authors,journal,year,doi,user_id,volume,issue,pages,publisher,item_type"
-LEGACY_PAPER_SELECT_COLUMNS = "id,title,authors,journal,year,doi,user_id"
-EXTENSION_PAPER_SELECT_COLUMNS = "id,item_id,title,authors,journal,year,doi,user_id,volume,issue,pages,publisher,item_type,pdf_path,supporting_path"
+TRASH_STATUS = "__bunken_trash_v1__"
+PAPER_SELECT_COLUMNS = "id,title,authors,journal,year,doi,user_id,volume,issue,pages,publisher,item_type,status"
+LEGACY_PAPER_SELECT_COLUMNS = "id,title,authors,journal,year,doi,user_id,status"
+EXTENSION_PAPER_SELECT_COLUMNS = PAPER_SELECT_COLUMNS + ",item_id,pdf_path,supporting_path"
 PDF_STORAGE_BUCKET = os.getenv("BUNKEN_PDF_STORAGE_BUCKET", "paper-pdfs")
 MAX_EXTENSION_PDF_BYTES = int(os.getenv("BUNKEN_EXTENSION_MAX_PDF_BYTES", str(25 * 1024 * 1024)))
 DOI_PATTERN = re.compile(r"10\.\d{4,9}/[-._;+()/:<>A-Z0-9]+", re.IGNORECASE)
@@ -799,7 +800,7 @@ def search_user_papers(
             allowed_ids = collection_ids if allowed_ids is None else allowed_ids & collection_ids
         if allowed_ids is not None:
             rows = [row for row in rows if str(row.get("id")) in allowed_ids]
-        return [paper_from_mapping(row) for row in rows]
+        return [paper_from_mapping(row) for row in rows if row.get("status") != TRASH_STATUS]
 
     if use_sqlite():
         normalized_query = f"%{(query or '').strip()}%"
@@ -883,7 +884,7 @@ def fetch_papers_by_ids(context: dict[str, str], paper_ids: list[str]) -> list[P
                 bearer_token=auth["bearer_token"],
                 api_key=auth["api_key"],
             )
-        by_id = {str(row["id"]): paper_from_mapping(row) for row in rows}
+        by_id = {str(row["id"]): paper_from_mapping(row) for row in rows if row.get("status") != TRASH_STATUS}
         return [by_id[paper_id] for paper_id in paper_ids if paper_id in by_id]
 
     if use_sqlite():
@@ -917,6 +918,13 @@ def fetch_papers_by_ids(context: dict[str, str], paper_ids: list[str]) -> list[P
 
 
 
+def _active_extension_matches(matches):
+    active = [row for row in matches if row.get("status") != TRASH_STATUS]
+    if matches and not active:
+        raise ValueError("この文献はゴミ箱にあります。bunkenで復元してからページ情報を更新してください。")
+    return active
+
+
 def find_existing_extension_item(context: dict[str, str], source: dict) -> dict | None:
     if not use_supabase():
         return None
@@ -937,7 +945,9 @@ def find_existing_extension_item(context: dict[str, str], source: dict) -> dict 
             bearer_token=auth["bearer_token"],
             api_key=auth["api_key"],
         )
-        matches = [row for row in rows or [] if normalize_doi(row.get("doi")).casefold() == doi]
+        matches = _active_extension_matches([
+            row for row in rows or [] if normalize_doi(row.get("doi")).casefold() == doi
+        ])
         if len(matches) > 1 or len(rows or []) >= 100:
             raise ValueError("同じDOIが複数登録されています。bunkenの重複確認を開いてください。")
         if matches:
@@ -965,6 +975,7 @@ def find_existing_extension_item(context: dict[str, str], source: dict) -> dict 
         if normalize_title_key(row.get("title")) == title_key
         and not (doi and normalize_doi(row.get("doi")))
     ]
+    matches = _active_extension_matches(matches)
     if len(matches) > 1:
         raise ValueError("同名・同年の文献が複数あります。DOIを確認してください。")
     return matches[0] if matches else None

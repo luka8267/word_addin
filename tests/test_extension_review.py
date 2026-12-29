@@ -56,6 +56,18 @@ class ExtensionReviewTests(unittest.TestCase):
                     self.tags.append({"id": 32, "name": tag["name"]})
         return {}
 
+    def test_trashed_items_are_invisible_to_word_and_block_duplicate_extension_writes(self):
+        self.existing = [{**PAPER, "status": db.TRASH_STATUS, "id": "p1", "item_id": "i1"}]
+        self.assertEqual(db.search_user_papers(USER, "Study"), [])
+        self.assertEqual(db.fetch_papers_by_ids(USER, ["p1"]), [])
+        for source in (PAPER, {**PAPER, "doi": ""}):
+            for action in (db.preview_extension_paper, db.save_extension_paper):
+                with self.assertRaisesRegex(ValueError, "ゴミ箱"):
+                    action(USER, source)
+        self.assertFalse(self.calls)
+        self.assertIn("status", db.PAPER_SELECT_COLUMNS.split(","))
+        self.assertIn("status", db.EXTENSION_PAPER_SELECT_COLUMNS.split(","))
+
     def test_preview_is_read_only_and_scoped(self):
         self.existing = [{**PAPER, "item_id": "i1", "pdf_path": "private"}]
         result = db.preview_extension_paper(USER, {**PAPER, "reviewed": False})
