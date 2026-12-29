@@ -5,14 +5,15 @@ import math
 import os
 import re
 import sqlite3
-import time
+import socket
+import uuid
 from datetime import datetime, timezone
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlencode, urljoin, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from .bunken_models import PaperSummary
 
@@ -36,7 +37,7 @@ DEBUG_ENDPOINTS_ENABLED = os.getenv("BUNKEN_ENABLE_DEBUG_ENDPOINTS", "").lower()
 SAMPLE_DATA_PATH = Path(__file__).resolve().with_name("sample_papers.json")
 PAPER_SELECT_COLUMNS = "id,title,authors,journal,year,doi,user_id,volume,issue,pages,publisher,item_type"
 LEGACY_PAPER_SELECT_COLUMNS = "id,title,authors,journal,year,doi,user_id"
-EXTENSION_PAPER_SELECT_COLUMNS = "id,item_id,title,authors,journal,year,doi,user_id,volume,issue,pages,publisher,item_type"
+EXTENSION_PAPER_SELECT_COLUMNS = "id,item_id,title,authors,journal,year,doi,user_id,volume,issue,pages,publisher,item_type,pdf_path,supporting_path"
 PDF_STORAGE_BUCKET = os.getenv("BUNKEN_PDF_STORAGE_BUCKET", "paper-pdfs")
 MAX_EXTENSION_PDF_BYTES = int(os.getenv("BUNKEN_EXTENSION_MAX_PDF_BYTES", str(25 * 1024 * 1024)))
 DOI_PATTERN = re.compile(r"10\.\d{4,9}/[-._;+()/:<>A-Z0-9]+", re.IGNORECASE)
@@ -185,7 +186,7 @@ def fetch_crossref_metadata(doi: str) -> dict:
     for candidate in dict.fromkeys(candidates):
         request = Request(
             f"https://api.crossref.org/works/{quote(candidate, safe='')}",
-            headers={"Accept": "application/json", "User-Agent": "bunken-extension/0.2.16"}, method="GET",
+            headers={"Accept": "application/json", "User-Agent": "bunken-extension/0.3.0"}, method="GET",
         )
         try:
             with urlopen(request, timeout=12) as response:
@@ -328,19 +329,24 @@ def relative_candidate_url(base_url: str, candidate_url: str) -> str:
 
 
 def is_public_http_url(value: str) -> bool:
-    parsed = urlparse(value or "")
-    if parsed.scheme not in {"http", "https"}:
-        return False
-    hostname = (parsed.hostname or "").lower()
-    if not hostname or hostname == "localhost":
-        return False
     try:
-        address = ipaddress.ip_address(hostname)
-        if address.is_private or address.is_loopback or address.is_link_local or address.is_multicast:
+        parsed = urlparse(value or "")
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or parsed.port not in (None, 80, 443)):
             return False
-    except ValueError:
-        pass
-    return True
+        addresses = socket.getaddrinfo(parsed.hostname, parsed.port or 443, type=socket.SOCK_STREAM)
+        ips = [ipaddress.ip_address(entry[4][0]) for entry in addresses]
+        return bool(ips) and all(ip.is_global and not ip.is_multicast for ip in ips)
+    except (OSError, ValueError):
+        return False
+
+
+class _PublicPdfRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_public_http_url(newurl):
+            raise ValueError("Unsupported PDF redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def fetch_pdf_candidate(url: str) -> tuple[bytes | None, str]:
@@ -355,8 +361,7 @@ def fetch_pdf_candidate(url: str) -> tuple[bytes | None, str]:
         method="GET",
     )
     try:
-        with urlopen(request, timeout=20) as response:
-            content_type = (response.headers.get("content-type") or "").split(";", maxsplit=1)[0].strip().lower()
+        with build_opener(_PublicPdfRedirects()).open(request, timeout=15) as response:
             content_length = int(response.headers.get("content-length") or "0")
             if content_length and content_length > MAX_EXTENSION_PDF_BYTES:
                 return None, "too_large"
@@ -371,11 +376,13 @@ def fetch_pdf_candidate(url: str) -> tuple[bytes | None, str]:
                     return None, "too_large"
                 chunks.append(chunk)
             data = b"".join(chunks)
-            if not data.startswith(b"%PDF") and content_type != "application/pdf":
+            if not data.startswith(b"%PDF-"):
                 return None, "not_pdf"
             return data, "ok"
-    except Exception as error:
-        return None, f"fetch_failed: {error}"
+    except HTTPError as error:
+        return None, "restricted" if error.code in (401, 403) else "fetch_failed"
+    except (OSError, ValueError):
+        return None, "fetch_failed"
 
 
 def storage_upload(path: str, body: bytes, content_type: str, context: dict[str, str]) -> None:
@@ -406,7 +413,7 @@ def make_extension_pdf_storage_path(user_id: str, item_id: str, source_url: str)
     filename = re.sub(r"[^A-Za-z0-9._-]+", "_", filename).strip("._") or "paper.pdf"
     if not filename.lower().endswith(".pdf"):
         filename = f"{filename}.pdf"
-    return f"{user_id}/pdfs/{int(time.time())}-{item_id[:8]}-{filename[:120]}"
+    return f"{user_id}/pdfs/{uuid.uuid4().hex}-{item_id[:8]}-{filename[:-4][:116]}.pdf"
 
 def extract_supabase_ref_from_url(url: str) -> str:
     hostname = urlparse(url or "").hostname or ""
@@ -841,6 +848,12 @@ def fetch_papers_by_ids(context: dict[str, str], paper_ids: list[str]) -> list[P
     if not paper_ids:
         return []
 
+    if len(paper_ids) > 100:
+        return [
+            paper
+            for start in range(0, len(paper_ids), 100)
+            for paper in fetch_papers_by_ids(context, paper_ids[start:start + 100])
+        ]
     user_id = context.get("userId", "")
     csv_ids = ",".join(paper_ids)
 
@@ -909,30 +922,35 @@ def find_existing_extension_item(context: dict[str, str], source: dict) -> dict 
         return None
     user_id = context.get("userId", "")
     auth = supabase_request_auth(context)
-    doi = source.get("doi") or ""
-    for doi_value in doi_lookup_values(doi):
+    doi = normalize_doi(source.get("doi")).casefold()
+    # For the interactive flow, check all DOI prefixes in one round trip.
+    doi_filters = [f"*{doi.rstrip('+')}*"] if doi and source.get("reviewed") else doi_lookup_values(doi)
+    for doi_value in doi_filters:
         rows = request_supabase(
             "/rest/v1/paper_items_view",
             query_params={
                 "select": EXTENSION_PAPER_SELECT_COLUMNS,
                 "user_id": f"eq.{user_id}",
                 "doi": f"ilike.{doi_value}",
-                "limit": "1",
+                "limit": "100",
             },
             bearer_token=auth["bearer_token"],
             api_key=auth["api_key"],
         )
-        if rows:
-            return rows[0]
+        matches = [row for row in rows or [] if normalize_doi(row.get("doi")).casefold() == doi]
+        if len(matches) > 1 or len(rows or []) >= 100:
+            raise ValueError("同じDOIが複数登録されています。bunkenの重複確認を開いてください。")
+        if matches:
+            return matches[0]
 
     title_key = normalize_title_key(source.get("title"))
-    if not title_key:
+    if not title_key or not source.get("year"):
         return None
     params = {
         "select": EXTENSION_PAPER_SELECT_COLUMNS,
         "user_id": f"eq.{user_id}",
         "title": f"ilike.{source.get('title')}",
-        "limit": "5",
+        "limit": "20",
     }
     if source.get("year"):
         params["year"] = f"eq.{source['year']}"
@@ -942,10 +960,14 @@ def find_existing_extension_item(context: dict[str, str], source: dict) -> dict 
         bearer_token=auth["bearer_token"],
         api_key=auth["api_key"],
     )
-    for row in rows or []:
-        if normalize_title_key(row.get("title")) == title_key:
-            return row
-    return None
+    matches = [
+        row for row in rows or []
+        if normalize_title_key(row.get("title")) == title_key
+        and not (doi and normalize_doi(row.get("doi")))
+    ]
+    if len(matches) > 1:
+        raise ValueError("同名・同年の文献が複数あります。DOIを確認してください。")
+    return matches[0] if matches else None
 
 
 def get_next_extension_display_order(context: dict[str, str]) -> int:
@@ -973,7 +995,7 @@ def get_next_extension_display_order(context: dict[str, str]) -> int:
         return 1
 
 
-def create_extension_item(context: dict[str, str], source: dict) -> dict:
+def create_extension_item(context: dict[str, str], source: dict) -> dict | None:
     user_id = context.get("userId", "")
     auth = supabase_request_auth(context)
     display_order = get_next_extension_display_order(context)
@@ -993,6 +1015,12 @@ def create_extension_item(context: dict[str, str], source: dict) -> dict:
             "legacy_display_order": str(display_order),
         },
     }
+    if source.get("reviewed"):
+        # A shared primary key makes simultaneous creates converge across API workers.
+        identity = normalize_doi(source.get("doi")).casefold() or (
+            f"title:{normalize_title_key(source.get('title'))}:{source.get('year') or ''}"
+        )
+        payload["id"] = str(uuid.uuid5(uuid.NAMESPACE_URL, f"bunken:extension:{user_id}:{identity}"))
     for field in ("volume", "issue", "pages", "publisher"):
         if source.get(field):
             payload[field] = source[field]
@@ -1002,10 +1030,10 @@ def create_extension_item(context: dict[str, str], source: dict) -> dict:
         json_body=payload,
         bearer_token=auth["bearer_token"],
         api_key=auth["api_key"],
-        prefer="return=representation",
+        prefer="resolution=ignore-duplicates,return=representation" if source.get("reviewed") else "return=representation",
     )
-    if not isinstance(rows, list) or not rows:
-        raise RuntimeError("Item insert did not return a row")
+    if not rows:
+        return None
     item = rows[0]
     creator_rows = [
         {
@@ -1024,18 +1052,19 @@ def create_extension_item(context: dict[str, str], source: dict) -> dict:
             for index, author in enumerate(source["authorDetails"], start=1)
         ]
     if creator_rows:
-        request_supabase(
-            "/rest/v1/creators",
-            method="POST",
-            json_body=creator_rows,
-            bearer_token=auth["bearer_token"],
-            api_key=auth["api_key"],
-            prefer="return=minimal",
-        )
+        try:
+            request_supabase(
+                "/rest/v1/creators", method="POST", json_body=creator_rows,
+                bearer_token=auth["bearer_token"], api_key=auth["api_key"], prefer="return=minimal",
+            )
+        except (RuntimeError, OSError):
+            if not source.get("reviewed"):
+                raise
+            item["authorWarning"] = True
     return item
 
 
-def create_extension_attachment(context: dict[str, str], item_id: str, storage_path: str, pdf_url: str) -> None:
+def create_extension_attachment(context: dict[str, str], item_id: str, storage_path: str, pdf_url: str, kind="pdf") -> None:
     user_id = context.get("userId", "")
     auth = supabase_request_auth(context)
     request_supabase(
@@ -1044,11 +1073,11 @@ def create_extension_attachment(context: dict[str, str], item_id: str, storage_p
         json_body={
             "item_id": item_id,
             "user_id": user_id,
-            "kind": "pdf",
+            "kind": kind,
             "storage_path": storage_path,
             "filename": Path(urlparse(pdf_url).path).name or "paper.pdf",
             "content_type": "application/pdf",
-            "title": "PDF from Chrome extension",
+            "title": "Supporting Information" if kind == "supporting" else "PDF from Chrome extension",
         },
         bearer_token=auth["bearer_token"],
         api_key=auth["api_key"],
@@ -1056,50 +1085,218 @@ def create_extension_attachment(context: dict[str, str], item_id: str, storage_p
     )
 
 
-def save_extension_paper(context: dict[str, str], payload: dict) -> dict:
+def _require_extension_auth(context):
     if not context.get("userId") or not context.get("access_token"):
         raise PermissionError("Authentication required")
     if not use_supabase():
         raise RuntimeError("Supabase is required for Chrome extension saves")
 
-    source = extension_source_from_payload(payload)
-    if source.get("doi"):
-        source = merge_extension_metadata(source, fetch_crossref_metadata(source["doi"]))
+
+def _extension_options(context, table, columns, order):
+    return request_supabase(
+        f"/rest/v1/{table}",
+        query_params={"select": columns, "user_id": f"eq.{context['userId']}", "order": order},
+        **supabase_request_auth(context),
+    )
+
+
+def _reviewed_source(payload):
+    # No URL or original meta-tag fallback: clearing a field in the editor is intentional.
+    raw = {key: payload.get(key) for key in (
+        "title", "authors", "journal", "year", "volume", "issue", "pages", "publisher", "abstract"
+    )}
+    source = extension_source_from_payload(raw)
+    source["reviewed"] = True
+    source["url"] = clean_extension_text(payload.get("url"))
+    source["doi"] = normalize_doi(payload.get("doi"))
+    if source["doi"] and not DOI_PATTERN.fullmatch(source["doi"]):
+        raise ValueError("DOIの形式を確認してください。")
+    if not source["title"]:
+        raise ValueError("タイトルを入力してください。")
+    if raw["year"] and not source["year"]:
+        raise ValueError("年は西暦4桁で入力してください。")
+    authors = payload.get("authors") or []
+    if not isinstance(authors, list) or not all(isinstance(name, str) for name in authors):
+        raise ValueError("著者を確認してください。")
+    source["authors"] = [name for value in authors if (name := clean_extension_text(value, 300))]
+    # Keep structured family names only where the displayed name still matches.
+    by_name = {}
+    for person in payload.get("authorDetails") or []:
+        if not isinstance(person, dict):
+            continue
+        family = clean_extension_text(person.get("family"), 300)
+        given = clean_extension_text(person.get("given"), 300)
+        if family:
+            by_name[f"{given} {family}".strip()] = {"family": family, "given": given}
+    source["authorDetails"] = [by_name.get(name, {"literal": name}) for name in source["authors"]]
+    return source
+
+
+def preview_extension_paper(context: dict, payload: dict) -> dict:
+    _require_extension_auth(context)
+    source = _reviewed_source(payload) if payload.get("reviewed") else extension_source_from_payload(payload)
+    lookup = not payload.get("reviewed") or payload.get("lookup") is True
+    metadata = fetch_crossref_metadata(source["doi"]) if lookup and source["doi"] else {}
+    source = merge_extension_metadata(source, metadata)
     if not source.get("title") and not source.get("doi"):
-        raise ValueError("title or DOI is required")
-
-    candidates = [relative_candidate_url(source.get("url", ""), value) for value in source.get("pdfCandidates") or []]
-    candidates = [value for index, value in enumerate(candidates) if value and value not in candidates[:index]]
-    source["pdfCandidates"] = candidates
-
+        raise ValueError("書誌情報を取得できませんでした。")
+    source["reviewed"] = True
     existing = find_existing_extension_item(context, source)
-    item = existing or create_extension_item(context, source)
-    item_id = str(item.get("item_id") or item.get("id") or "")
+    preview = {key: source.get(key) for key in (
+        "title", "authors", "authorDetails", "journal", "year", "doi", "volume", "issue", "pages", "publisher", "abstract"
+    )}
+    match = None
+    if existing:
+        match = {
+            "itemId": str(existing["item_id"]), "title": existing.get("title"), "doi": existing.get("doi"),
+            "by": "doi" if source["doi"] and existing.get("doi") else "titleYear",
+            "hasPdf": bool(existing.get("pdf_path")), "hasSupporting": bool(existing.get("supporting_path")),
+            "fields": {key: existing.get(key) for key in (
+                "title", "authors", "journal", "year", "doi", "volume", "issue", "pages", "publisher"
+            )},
+        }
+    return {
+        "preview": preview, "verified": bool(metadata), "existing": match,
+        "missingMetadata": extension_missing_metadata_fields(source),
+        "collections": _extension_options(context, "collections", "id,name,parent_id", "sort_order.asc,name.asc"),
+        "tags": [row["name"] for row in _extension_options(context, "tags", "name", "name.asc")],
+    }
 
-    pdf_result = {"saved": False, "storagePath": "", "sourceUrl": "", "reason": "no_candidate"}
-    if item_id and not existing:
-        for candidate in candidates[:5]:
+
+def _validate_classification(context, payload):
+    collection_id = payload.get("collectionId") or ""
+    if collection_id:
+        try:
+            collection_id = str(uuid.UUID(str(collection_id)))
+        except ValueError:
+            raise ValueError("コレクションを選び直してください。") from None
+        rows = request_supabase(
+            "/rest/v1/collections",
+            query_params={"select": "id", "id": f"eq.{collection_id}", "user_id": f"eq.{context['userId']}"},
+            **supabase_request_auth(context),
+        )
+        if not rows:
+            raise ValueError("保存先が見つかりません。コレクションを選び直してください。")
+    tags = payload.get("tags") or []
+    if not isinstance(tags, list) or len(tags) > 30 or any(
+        not isinstance(tag, str) or len(tag) > 100 or not tag.strip() for tag in tags
+    ):
+        raise ValueError("タグは各100文字以内で30個まで指定できます。")
+    return collection_id, list(dict.fromkeys(tag.strip() for tag in tags))
+
+
+def _classify_extension_item(context, item_id, collection_id, tags):
+    # Additive only. Never replace existing memberships or remove a tag.
+    auth = supabase_request_auth(context)
+    prefer = "resolution=ignore-duplicates,return=minimal"
+    if collection_id:
+        request_supabase(
+            "/rest/v1/collection_items", method="POST",
+            json_body={"collection_id": collection_id, "item_id": item_id}, prefer=prefer, **auth,
+        )
+    if tags:
+        request_supabase(
+            "/rest/v1/tags", method="POST", query_params={"on_conflict": "user_id,name"},
+            json_body=[{"user_id": context["userId"], "name": name} for name in tags],
+            prefer=prefer, **auth,
+        )
+        ids = {row["name"]: str(row["id"]) for row in _extension_options(context, "tags", "id,name", "name.asc")}
+        if not all(name in ids for name in tags):
+            raise ValueError("タグを確認できませんでした。")
+        request_supabase(
+            "/rest/v1/item_tags", method="POST",
+            json_body=[{"item_id": item_id, "tag_id": ids[name]} for name in tags],
+            prefer=prefer, **auth,
+        )
+
+
+def _save_extension_file(context, item_id, kind, candidates, already_attached):
+    result = {"saved": False, "storagePath": "", "sourceUrl": "", "reason": "no_candidate"}
+    if not candidates:
+        return result
+    if already_attached:
+        return {**result, "reason": "already_attached"}
+    for candidate in candidates[:5]:
+        result["sourceUrl"] = candidate
+        try:
             pdf_bytes, reason = fetch_pdf_candidate(candidate)
             if not pdf_bytes:
-                pdf_result = {"saved": False, "storagePath": "", "sourceUrl": candidate, "reason": reason}
+                result["reason"] = reason
                 continue
-            storage_path = make_extension_pdf_storage_path(context["userId"], item_id, candidate)
-            storage_upload(storage_path, pdf_bytes, "application/pdf", context)
-            create_extension_attachment(context, item_id, storage_path, candidate)
-            pdf_result = {"saved": True, "storagePath": storage_path, "sourceUrl": candidate, "reason": "ok"}
-            break
+            path = make_extension_pdf_storage_path(context["userId"], item_id, candidate)
+            storage_upload(path, pdf_bytes, "application/pdf", context)
+            create_extension_attachment(context, item_id, path, candidate, kind)
+            return {**result, "saved": True, "storagePath": path, "reason": "ok"}
+        except (ValueError, RuntimeError, OSError):
+            # The item may already exist: do not report that the entire save failed.
+            return {**result, "reason": "attachment_failed"}
+    return result
+
+
+def save_extension_paper(context: dict[str, str], payload: dict) -> dict:
+    _require_extension_auth(context)
+    reviewed = payload.get("reviewed") is True
+    if reviewed:
+        source = _reviewed_source(payload)
+        # Only the selected file may be attached. Empty means deliberately unchecked.
+        candidates = [payload["pdfUrl"]] if payload.get("pdfUrl") else []
+        supporting = [payload["supportingUrl"]] if payload.get("supportingUrl") else []
+        if any(not isinstance(url, str) or len(url) > 2000 for url in candidates + supporting):
+            raise ValueError("添付ファイルのURLを確認してください。")
+        if candidates and candidates == supporting:
+            raise ValueError("本文と補足資料には別のPDFを選んでください。")
+    else:
+        # v0.2.x clients only have a save action, not a reviewed preview.
+        source = extension_source_from_payload(payload)
+        if source.get("doi"):
+            source = merge_extension_metadata(source, fetch_crossref_metadata(source["doi"]))
+        if not source.get("title") and not source.get("doi"):
+            raise ValueError("title or DOI is required")
+        urls = (relative_candidate_url(source["url"], url) for url in source["pdfCandidates"])
+        candidates = list(dict.fromkeys(url for url in urls if url))
+        supporting = []
+    source["pdfCandidates"] = candidates
+    existing = find_existing_extension_item(context, source)
+    expected = payload.get("existingItemId") if reviewed else None
+    if expected and (not existing or str(existing["item_id"]) != str(expected)):
+        raise ValueError("登録状況が変わりました。ページ情報を更新してから再確認してください。")
+    if expected and not (source["doi"] and normalize_doi(existing.get("doi"))) and payload.get("confirmTitleMatch") is not True:
+        raise ValueError("タイトルと年が一致する文献を確認してください。")
+    if existing and not expected:
+        candidates = []
+        supporting = []
+        collection_id, tags = "", []
+    elif reviewed:
+        collection_id, tags = _validate_classification(context, payload)
+    else:
+        collection_id, tags = "", []
+
+    item = existing or create_extension_item(context, source)
+    if not item:
+        raise ValueError("別の保存処理と重なりました。ページ情報を更新して登録状況を確認してください。")
+    item_id = str(item.get("item_id") or item["id"])
+    warnings = []
+    if item.get("authorWarning"):
+        warnings.append("著者の登録を確認できませんでした。文献詳細で著者を確認してください。")
+    classified = False
+    if collection_id or tags:
+        try:
+            _classify_extension_item(context, item_id, collection_id, tags)
+            classified = True
+        except (ValueError, RuntimeError, OSError):
+            warnings.append("分類を完了できませんでした。文献詳細でタグとコレクションを確認してください。")
 
     return {
-        "saved": not bool(existing),
-        "duplicate": bool(existing),
-        "itemId": item_id,
-        "paperId": str(item.get("id") or ""),
+        "saved": not bool(existing), "duplicate": bool(existing), "applied": not existing or bool(expected),
+        "itemId": item_id, "paperId": str(item["id"]),
         "title": item.get("title") or source.get("title") or "",
         "doi": item.get("doi") or source.get("doi") or "",
-        "missingMetadata": extension_missing_metadata_fields(source),
-        "pdfCandidates": candidates,
-        "pdf": pdf_result,
+        "missingMetadata": extension_missing_metadata_fields(existing or source),
+        "pdfCandidates": candidates, "warnings": warnings, "classified": classified,
+        "pdf": _save_extension_file(context, item_id, "pdf", candidates, item.get("pdf_path")),
+        "supporting": _save_extension_file(context, item_id, "supporting", supporting, item.get("supporting_path")),
     }
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -1204,6 +1401,45 @@ def list_document_citations(context: dict[str, str], word_document_id: str) -> d
     }
 
 
+def merged_citation_targets(context, missing_ids):
+    """Return confirmed merge paths only, never infer a match from titles."""
+    if not use_supabase() or not context.get("access_token") or not context.get("userId"):
+        return []
+    history = request_supabase(
+        "/rest/v1/duplicate_merge_backups",
+        query_params={
+            "select": "duplicate_paper_id,duplicate_item_id,keeper_paper_id,old_title:duplicate_snapshot->>title",
+            "user_id": f"eq.{context['userId']}", "order": "created_at.desc", "limit": "1000",
+        },
+        **supabase_request_auth(context),
+    )
+    destinations, titles = {}, {}
+    for row in history:
+        target = str(row.get("keeper_paper_id") or "")
+        if not re.fullmatch(r"[\w-]+", target):
+            continue
+        for key in ("duplicate_paper_id", "duplicate_item_id"):
+            old_id = str(row.get(key) or "")
+            if old_id:
+                destinations.setdefault(old_id, set()).add(target)
+                titles.setdefault(old_id, row.get("old_title") or "")
+
+    resolved = {}
+    for old_id in missing_ids:
+        seen = set()
+        target = old_id
+        while target not in seen and len(destinations.get(target, ())) == 1:
+            seen.add(target)
+            target = next(iter(destinations[target]))
+        if seen and target not in destinations:
+            resolved[old_id] = target
+    live = _paper_map_for_ids(context, list(resolved.values()))
+    return [
+        {"from": key, "to": target, "fromTitle": titles[key], "toTitle": live[target].title}
+        for key, target in resolved.items() if target in live
+    ]
+
+
 def sync_document_citations(context: dict[str, str], payload: dict) -> dict:
     user_id = context.get("userId", "")
     if not use_supabase():
@@ -1215,6 +1451,23 @@ def sync_document_citations(context: dict[str, str], payload: dict) -> dict:
     if not word_document_id:
         raise ValueError("wordDocumentId is required")
 
+    citations = payload.get("citations")
+    if not isinstance(citations, list) or (not citations and payload.get("allowEmpty") is not True):
+        raise ValueError("引用一覧を確認できませんでした。")
+    if not all(isinstance(c, dict) for c in citations):
+        raise ValueError("引用一覧の形式を確認できませんでした。")
+    keys = [str(c.get("citationId") or "") for c in citations]
+    if len(set(keys)) != len(keys) or any(not re.fullmatch(r"[\w-]+", key) for key in keys):
+        raise ValueError("引用キーが不正または重複しています。")
+    for citation in citations:
+        items = citation.get("items")
+        if not isinstance(items, list) or not items or any(
+            not isinstance(item, dict) or not item.get("paperId") for item in items
+        ):
+            raise ValueError("引用文献を確認できませんでした。")
+    ids = {str(item["paperId"]) for citation in citations for item in citation["items"]}
+    if ids and ids.difference(_paper_map_for_ids(context, sorted(ids))):
+        raise ValueError("取得できない引用文献があります。参考文献を更新して統合先を確認してください。")
     auth = supabase_request_auth(context)
     now = _utc_now_iso()
     document_rows = request_supabase(
@@ -1237,16 +1490,8 @@ def sync_document_citations(context: dict[str, str], payload: dict) -> dict:
         raise RuntimeError("Document sync did not return a document row")
 
     document_id = str(document_rows[0]["id"])
-    request_supabase(
-        "/rest/v1/document_citations",
-        method="DELETE",
-        query_params={"document_id": f"eq.{document_id}"},
-        bearer_token=auth["bearer_token"],
-        api_key=auth["api_key"],
-    )
-
     citation_rows = []
-    for index, citation in enumerate(payload.get("citations") or []):
+    for index, citation in enumerate(citations):
         citation_key = str(citation.get("citationId") or "").strip()
         if not citation_key:
             continue
@@ -1274,11 +1519,43 @@ def sync_document_citations(context: dict[str, str], payload: dict) -> dict:
         request_supabase(
             "/rest/v1/document_citations",
             method="POST",
+            query_params={"on_conflict": "document_id,citation_key"},
             json_body=citation_rows,
             bearer_token=auth["bearer_token"],
             api_key=auth["api_key"],
-            prefer="return=minimal",
+            prefer="resolution=merge-duplicates,return=minimal",
         )
+
+    # Prune only after all current entries were saved successfully.
+    obsolete = {"document_id": f"eq.{document_id}", "updated_at": f"lt.{now}"}
+    joined_keys = ",".join(keys)
+    if len(joined_keys) <= 4000:
+        if keys:
+            obsolete["citation_key"] = f"not.in.({joined_keys})"
+        request_supabase("/rest/v1/document_citations", method="DELETE", query_params=obsolete, **auth)
+    else:
+        # Splitting a NOT IN filter could delete the other batch's citations.
+        # Instead, identify stale rows and delete only their explicit IDs.
+        current = set(keys)
+        stale = []
+        offset = 0
+        while True:
+            rows = request_supabase(
+                "/rest/v1/document_citations",
+                query_params={**obsolete, "select": "id,citation_key", "order": "id.asc",
+                              "limit": "500", "offset": str(offset)}, **auth,
+            )
+            if not rows:
+                break
+            stale.extend(str(row["id"]) for row in rows if row["citation_key"] not in current)
+            offset += len(rows)
+            if len(rows) < 500:
+                break
+        for start in range(0, len(stale), 100):
+            request_supabase(
+                "/rest/v1/document_citations", method="DELETE",
+                query_params={**obsolete, "id": f"in.({','.join(stale[start:start + 100])})"}, **auth,
+            )
 
     return {
         "synced": True,

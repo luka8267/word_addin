@@ -19,6 +19,8 @@ from shared.data_access import (
     fetch_papers_by_ids,
     list_document_citations,
     login_with_password,
+    merged_citation_targets,
+    preview_extension_paper,
     refresh_access_token,
     resolve_request_context,
     save_extension_paper,
@@ -166,14 +168,23 @@ def handle_papers(handler):
 
 def _load_format_papers(handler, req, paper_ids):
     unique_ids = list(dict.fromkeys(paper_ids))
-    papers = fetch_papers_by_ids(resolve_request_context(req), unique_ids)
+    context = resolve_request_context(req)
+    papers = fetch_papers_by_ids(context, unique_ids)
     by_id = {str(paper.id): paper for paper in papers}
     missing_ids = [paper_id for paper_id in unique_ids if paper_id not in by_id]
     if missing_ids:
+        try:
+            replacements = merged_citation_targets(context, missing_ids)
+        except PermissionError:
+            raise
+        except (RuntimeError, OSError):
+            # Missing papers must still stop formatting if history is unavailable.
+            replacements = []
         handler.json_response(
             {
                 "error": "取得できない引用文献があります。",
                 "missingPaperIds": missing_ids,
+                "mergeTargets": replacements,
             },
             status=409,
         )
@@ -278,3 +289,8 @@ def handle_extension_save(handler):
     req = handler.request_parts()
     result = save_extension_paper(resolve_request_context(req), req.get_json())
     handler.json_response(result)
+
+
+def handle_extension_preview(handler):
+    req = handler.request_parts()
+    handler.json_response(preview_extension_paper(resolve_request_context(req), req.get_json()))

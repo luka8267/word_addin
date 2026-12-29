@@ -41,6 +41,19 @@ class FormatMissingPaperTests(unittest.TestCase):
                 self.assertEqual(kwargs["status"], 409)
                 self.assertEqual(args[0]["missingPaperIds"], ["b"])
 
+    def test_missing_history_still_returns_conflict_instead_of_formatting_partial_list(self):
+        handler = self.handler({"paperIds": ["a", "b"]})
+        with (
+            patch.object(api, "resolve_request_context", return_value={}),
+            patch.object(api, "fetch_papers_by_ids", return_value=[paper("a")]),
+            patch.object(api, "merged_citation_targets", side_effect=RuntimeError("unavailable")),
+        ):
+            api.handle_bibliography_format(handler)
+        args, kwargs = handler.json_response.call_args
+        self.assertEqual(kwargs["status"], 409)
+        self.assertEqual(args[0]["missingPaperIds"], ["b"])
+        self.assertEqual(args[0]["mergeTargets"], [])
+
     def test_citation_lookup_rejoins_by_id_and_preserves_each_locator(self):
         handler = self.handler({"style": "apa", "items": [
             {"paperId": "a", "locator": "p. 1"},

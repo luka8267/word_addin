@@ -63,6 +63,12 @@ function setup(t, {
   dom.window.fetch = async (url, init) => {
     requests.push(url);
     const payload = JSON.parse(init.body);
+    if (mode.startsWith("merged") && payload.paperIds?.includes("b")) {
+      const to = mode === "merged-stale" && requests.length > 1 ? "d" : "a";
+      return { ok: false, status: 409, json: async () => ({
+        missingPaperIds: ["b"], mergeTargets: [{ from: "b", to, fromTitle: "Old", toTitle: "Kept" }],
+      }) };
+    }
     if (mode === "missing") {
       return { ok: false, status: 409, json: async () => ({ missingPaperIds: ["b"] }) };
     }
@@ -93,6 +99,7 @@ function setup(t, {
   setBusy(false);
   return {
     writes, requests, controls, bibliography, replacement, original, saved: () => saved,
+    document: dom.window.document,
     insert: (id) => insertSelectedPaperCitation({ id, title: "Test paper" }),
     remove: (controlId) => {
       state.editingCitationControlId = controlId;
@@ -135,6 +142,27 @@ test("complete lookup updates the three citations and bibliography together", as
   assert.deepEqual(h.writes, [
     "citation", "citation", "citation", "delete bibliography", "insert control", "new bibliography", "settings",
   ]);
+});
+
+test("a confirmed merge relinks citations only after review and rechecks the full list", async (t) => {
+  const h = setup(t, { mode: "merged" });
+  assert.match(await h.refresh(), /統合先を確認/);
+  assert.equal(h.document.getElementById("merge-targets").textContent, "Old → Kept");
+  assert.deepEqual(h.writes, []);
+  assert.match(await h.refresh("apply-merge"), /統合先に引用を変更/);
+  assert.deepEqual(h.saved().citations.map(c => c.paperIds), [["a"], ["a"], ["c"]]);
+  assert.equal(h.saved().citations[1].locator, "p. 2");
+  assert.deepEqual(h.controls.slice(0, 3).map(c => c.text), ["1", "1", "2"]);
+  assert.doesNotMatch(h.replacement.html, /Paper b/);
+});
+
+test("cancelled or stale merge previews never change the document", async (t) => {
+  for (const action of ["cancel-merge", "apply-merge"]) {
+    const h = setup(t, { mode: "merged-stale" });
+    await h.refresh();
+    assert.match(await h.refresh(action), /キャンセル|変わりました/);
+    assert.deepEqual(h.writes, []);
+  }
 });
 
 test("inserting a citation does not touch Word when a referenced paper is missing", async (t) => {

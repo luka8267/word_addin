@@ -101,6 +101,10 @@
   const citationEditItems = document.getElementById("citation-edit-items");
   const deleteCitationButton = document.getElementById("delete-citation-button");
   const refreshBibliographyButton = document.getElementById("refresh-bibliography-button");
+  const mergeReview = document.getElementById("merge-review");
+  const applyMergeButton = document.getElementById("apply-merge");
+  const cancelMergeButton = document.getElementById("cancel-merge");
+  let pendingMerge = null;
   const documentCitationsMessage = document.getElementById("document-citations-message");
   const documentCitationsPanel = document.getElementById("document-citations-panel");
   const documentCitationsToggleButton = document.getElementById("document-citations-toggle-button");
@@ -327,6 +331,7 @@
 
   function renderAuthState() {
     const isAuthenticated = !!(state.auth && state.auth.accessToken);
+    if (!isAuthenticated) hideMergeReview();
     authCard.classList.toggle("hidden", isAuthenticated);
     appCard.classList.toggle("hidden", !isAuthenticated);
     searchCard.classList.toggle("hidden", !isAuthenticated);
@@ -371,6 +376,8 @@
     addPaperToCitationButton.disabled = disabled || !state.editingCitationControlId || !state.selectedPaper;
     deleteCitationButton.disabled = disabled || !state.editingCitationControlId;
     refreshBibliographyButton.disabled = disabled;
+    applyMergeButton.disabled = disabled;
+    cancelMergeButton.disabled = disabled;
     refreshDocumentCitationsButton.disabled = disabled;
     checkDocumentCitationsButton.disabled = disabled;
     repairDocumentCitationsButton.disabled = disabled || state.documentSyncIssues.length === 0;
@@ -1180,7 +1187,10 @@
     if (!response.ok) {
       const payload = await response.json().catch(() => null);
       if (response.status === 409 && Array.isArray(payload?.missingPaperIds) && payload.missingPaperIds.length) {
-        throw missingCitationPapersError(payload.missingPaperIds);
+        const error = missingCitationPapersError(payload.missingPaperIds);
+        error.missingIds = payload.missingPaperIds;
+        error.targets = payload.mergeTargets || [];
+        throw error;
       }
       const detail = payload?.error ? ` - ${payload.error}` : "";
       if (/bad_jwt|invalid JWT|token signature is invalid/i.test(detail)) {
@@ -1735,7 +1745,7 @@
     // Only explicit deletion of a recognized citation can intentionally leave no citations.
     if (!removeControlId) requireCitationsForRefresh(numbering);
     const bibliography = await formatCompleteBibliography(numbering.orderedPaperIds, numbering.activeStyle);
-    return { numbering, bibliography };
+    return { numbering, bibliography, explicitRemoval: Boolean(removeControlId) };
   }
 
   async function updateBibliographyFromState(documentState, prepared) {
@@ -1781,7 +1791,7 @@
       documentState.bibliographyControlId = control.id;
     });
 
-    await saveAndSyncDocumentState(documentState);
+    const sync = await saveAndSyncDocumentState(documentState, prepared?.explicitRemoval === true);
     const contextCount = (documentState.citations || []).filter(function (citation) {
       return !!citation.contextText;
     }).length;
@@ -1789,6 +1799,7 @@
       orderedPaperIds: numbering.orderedPaperIds,
       bibliography,
       contextCount,
+      sync,
     };
   }
 
@@ -1846,7 +1857,7 @@
     };
   }
 
-  async function syncDocumentCitations(documentState) {
+  async function syncDocumentCitations(documentState, allowEmpty = false) {
     if (!(state.auth && state.auth.accessToken)) {
       return { synced: false, reason: "not_authenticated" };
     }
@@ -1855,7 +1866,7 @@
       headers: {
         "Content-Type": "application/json",
       },
-      body: JSON.stringify(buildCitationSyncPayload(documentState)),
+      body: JSON.stringify({ ...buildCitationSyncPayload(documentState), allowEmpty }),
     });
   }
 
@@ -1880,12 +1891,15 @@
     renderDocumentCitations();
   }
 
-  async function saveAndSyncDocumentState(documentState) {
+  async function saveAndSyncDocumentState(documentState, allowEmpty = false) {
+    if (!allowEmpty && !documentState.citations?.length) {
+      throw new Error("引用が0件のため、同期記録を変更しませんでした。");
+    }
     documentState.wordDocumentId = documentState.wordDocumentId || buildWordDocumentId();
     documentState.documentTitle = getCurrentDocumentTitle();
     await saveDocumentState(documentState);
     try {
-      return await syncDocumentCitations(documentState);
+      return await syncDocumentCitations(documentState, allowEmpty);
     } catch (error) {
       console.warn("bunken document citation sync failed", error);
       return {
@@ -2191,11 +2205,17 @@
     documentCitationsMessage.textContent = "この文書の引用を更新しています...";
     try {
       const documentState = await loadDocumentState();
+      const controls = await getCitationControlIdsInDocument();
+      assertRecognizedCitationControls(controls, mapCitationsByControlId(documentState.citations));
+      if (!controls.length || controls.length !== documentState.citations.length) {
+        throw new Error("本文と引用記録が一致しません。先に参考文献を更新してください。");
+      }
       documentState.citations = await collectCitationContextTexts(documentState.citations || []);
       const contextCount = (documentState.citations || []).filter(function (citation) {
         return !!citation.contextText;
       }).length;
-      await saveAndSyncDocumentState(documentState);
+      const sync = await saveAndSyncDocumentState(documentState);
+      if (!sync?.synced) throw new Error("引用一覧を同期できません。参考文献を更新して引用先を確認してください。");
       await loadDocumentCitationSummary(documentState);
       state.hasLoadedDocumentCitations = true;
       await checkDocumentCitationSync(documentState);
@@ -2303,17 +2323,88 @@
     });
   }
 
+  function hideMergeReview() {
+    pendingMerge = null;
+    mergeReview.classList.add("hidden");
+    document.getElementById("merge-targets").textContent = "";
+  }
+
+  function mergePlan(error, doc) {
+    if (!doc || !error.missingIds?.length || !Array.isArray(error.targets)) return null;
+    const ids = new Set(doc.citations.flatMap(c => c.paperIds));
+    if (error.targets.length !== error.missingIds.length || !error.missingIds.every(id =>
+      ids.has(id) && error.targets.filter(t => t.from === id && t.to && t.to !== id).length === 1)) return null;
+    return {
+      targets: error.targets,
+      documentId: doc.wordDocumentId,
+      citations: doc.citations.map(c => [c.controlId, c.paperIds, c.locator]),
+    };
+  }
+
+  cancelMergeButton.addEventListener("click", () => {
+    hideMergeReview();
+    setStatus("文書を変更せずにキャンセルしました。");
+  });
+
+  applyMergeButton.addEventListener("click", async () => {
+    if (!pendingMerge || state.isBusy) return;
+    const approved = pendingMerge;
+    hideMergeReview();
+    setBusy(true);
+    try {
+      const doc = await loadDocumentState();
+      let current = null;
+      try {
+        await prepareBibliographyRefresh(doc);
+      } catch (error) {
+        current = mergePlan(error, doc);
+        if (!current) throw error;
+      }
+      if (JSON.stringify(approved) !== JSON.stringify(current)) {
+        throw new Error("文書または統合先が変わりました。もう一度参考文献を更新してください。");
+      }
+      const replacements = new Map(current.targets.map(t => [t.from, t.to]));
+      for (const citation of doc.citations) {
+        citation.paperIds = [...new Set(citation.paperIds.map(id => replacements.get(id) || id))];
+      }
+      const result = await updateBibliographyFromState(doc);
+      updateEditingCitationFromDocumentState(doc);
+      await loadDocumentCitationSummary(doc);
+      setStatus(result.sync?.synced === false
+        ? "文書の引用先を変更しました。アプリへの同期は再試行してください。"
+        : "統合先に引用を変更し、参考文献を更新しました。");
+    } catch (error) {
+      setStatus(error.message || "引用先を変更できませんでした。");
+    } finally {
+      setBusy(false);
+    }
+  });
+
   refreshBibliographyButton.addEventListener("click", async function () {
+    hideMergeReview();
     setBusy(true);
     setStatus("参考文献を更新しています。");
+    let documentState;
     try {
-      const documentState = await loadDocumentState();
+      documentState = await loadDocumentState();
       const result = await updateBibliographyFromState(documentState);
       await loadDocumentCitationSummary(documentState);
       state.hasLoadedDocumentCitations = true;
+      if (result.sync?.synced === false) {
+        setStatus("参考文献を更新しました。アプリへの同期は再試行してください。");
+        return;
+      }
       setStatus(`参考文献を更新しました。引用文同期: ${result.contextCount}/${(documentState.citations || []).length}件`);
     } catch (error) {
-      setStatus(error && error.message ? error.message : "参考文献の更新に失敗しました。");
+      pendingMerge = mergePlan(error, documentState);
+      if (pendingMerge) {
+        document.getElementById("merge-targets").textContent = pendingMerge.targets
+          .map(t => (t.fromTitle || t.from) + " → " + (t.toTitle || t.to)).join("\n");
+        mergeReview.classList.remove("hidden");
+        setStatus("統合先を確認してください。文書はまだ変更していません。");
+      } else {
+        setStatus(error && error.message ? error.message : "参考文献の更新に失敗しました。");
+      }
     } finally {
       setBusy(false);
     }
@@ -2337,9 +2428,6 @@
           state.auth.email = session.email;
           state.auth.username = session.username;
           saveAuthState(state.auth);
-          if ((documentState.citations || []).length > 0) {
-            await saveAndSyncDocumentState(documentState);
-          }
           setStatus("bunkenn に接続しました。");
         } else {
           saveAuthState(null);

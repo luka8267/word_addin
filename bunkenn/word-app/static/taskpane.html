@@ -327,6 +327,12 @@
         <h2>参考文献</h2>
         <p class="message">文書内の引用をもとに、末尾の参考文献ブロックを更新します。</p>
         <button id="refresh-bibliography-button" class="button secondary">参考文献を更新</button>
+        <section id="merge-review" class="hidden" aria-live="polite">
+          <p class="message">統合された文献があります。引用先の変更を確認してください。</p>
+          <div id="merge-targets" class="message" style="overflow-wrap:anywhere;white-space:pre-line"></div>
+          <button id="apply-merge" class="button primary" type="button">統合先に変更して参考文献を更新</button>
+          <button id="cancel-merge" class="button ghost" type="button">キャンセル</button>
+        </section>
       </section>
 
       <section id="document-citations-card" class="card hidden">
@@ -350,6 +356,6 @@
 
       <footer id="status" class="status">Word と接続中です。</footer>
     </main>
-    <script src="./taskpane.js?v=custom-citation-styles-v1"></script>
+    <script src="./taskpane.js?v=merge-review-v1"></script>
   </body>
 </html>
