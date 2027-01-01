@@ -1,5 +1,5 @@
 (function () {
-const DOI_RE = /10\.\d{4,9}\/[-._;+()/:<>A-Z0-9]+/i;
+const DOI_RE = /10\.\d{4,9}\/[-._;+()/:<>~!$&'*=@,\[\]A-Z0-9]+/i;
 
 function cleanMetadataText(value) {
   const text = String(value ?? "").trim();
@@ -28,6 +28,8 @@ function cleanPaperTitle(value, journal = "") {
 
 function normalizeDoi(value) {
   let decoded = String(value || "");
+  const path = decoded.trim().split(/[?#]/)[0];
+  if (/^(?:https?:\/\/|(?:dx\.)?doi\.org\/)/i.test(path) && DOI_RE.test(path)) decoded = path;
   try { decoded = decodeURIComponent(decoded); } catch (_error) { /* Keep malformed percent escapes intact. */ }
   const text = decoded
     .replace(/^doi:\s*/i, "")
@@ -36,6 +38,14 @@ function normalizeDoi(value) {
   const match = text.match(DOI_RE);
   let doi = match ? match[0].replace(/[.,;]+$/, "") : text.replace(/[.,;]+$/, "");
   if (/^https?:\/\/(?:www\.)?degruyter(?:brill)?\.com\//i.test(decoded)) doi = doi.replace(/\/html$/i, "");
+  const excess = {};
+  for (const [open, close] of ["()", "[]", "<>"]) {
+    excess[close] = doi.split(close).length - doi.split(open).length;
+  }
+  while (excess[doi.at(-1)] > 0) {
+    excess[doi.at(-1)]--;
+    doi = doi.slice(0, -1).replace(/[.,;]+$/, "");
+  }
   return doi;
 }
 

@@ -6,7 +6,7 @@ const { JSDOM } = require("jsdom");
 
 const root = path.resolve(__dirname, "..");
 const html = fs.readFileSync(path.join(root, "bunkenn/word-app/static/taskpane.html"), "utf8");
-const source = fs.readFileSync(path.join(root, "bunkenn/word-app/static/taskpane.js"), "utf8");
+const source = require("./taskpane_source");
 const custom = {
   name: "研究室", kind: "numeric", superscript: true,
   citationTemplate: "[{number}]", bibliographyTemplate: "{number}. {title}",

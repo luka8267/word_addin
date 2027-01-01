@@ -17,11 +17,12 @@ class MergeTargetTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 db.sync_document_citations(self.context, payload)
             req.assert_not_called()
-            req.side_effect = [[{"id": "doc"}], {}]
+            req.return_value = {"synced": True, "syncedAt": "t1", "documentId": "doc", "citationCount": 0}
             result = db.sync_document_citations(self.context, {**payload, "allowEmpty": True})
             self.assertEqual(result["citationCount"], 0)
-            self.assertEqual(req.call_args.kwargs["method"], "DELETE")
-            self.assertEqual(req.call_args.kwargs["query_params"]["document_id"], "eq.doc")
+            req.assert_called_once()
+            self.assertEqual(req.call_args.args[0], "/rest/v1/rpc/sync_word_document")
+            self.assertIs(req.call_args.kwargs["json_body"]["p_allow_empty"], True)
 
     def test_chains_are_followed_but_cycles_and_ambiguous_targets_are_not(self):
         history = [
@@ -45,19 +46,21 @@ class MergeTargetTests(unittest.TestCase):
                 })
             req.assert_not_called()
 
-    def test_large_sync_only_deletes_explicit_stale_ids(self):
+    def test_large_sync_is_one_atomic_request(self):
         rows = [{"citationId": f"cit_2026122912000000_{i}", "items": [{"paperId": "p"}]} for i in range(240)]
-        stale = [{"id": "old-row", "citation_key": "old"}, {"id": "live-row", "citation_key": rows[-1]["citationId"]}]
-        with patch.object(db, "use_supabase", return_value=True), \
-                patch.object(db, "_paper_map_for_ids", return_value={"p": {}}), \
-                patch.object(db, "request_supabase", side_effect=[[{"id": "doc"}], {}, stale, {}]) as req:
-            result = db.sync_document_citations(self.context, {"wordDocumentId": "doc", "citations": rows})
-        self.assertEqual(result["citationCount"], len(rows))
-        self.assertEqual(req.call_args.kwargs["method"], "DELETE")
-        filters = req.call_args.kwargs["query_params"]
-        self.assertEqual(filters["document_id"], "eq.doc")
-        self.assertEqual(filters["id"], "in.(old-row)")
-        self.assertTrue(filters["updated_at"].startswith("lt."))
+        result = {"synced": True, "syncedAt": "t2", "documentId": "doc", "citationCount": len(rows)}
+        with (patch.object(db, "use_supabase", return_value=True),
+              patch.object(db, "_paper_map_for_ids", return_value={"p": {}}),
+              patch.object(db, "request_supabase", return_value=result) as req):
+            saved = db.sync_document_citations(self.context, {
+                "wordDocumentId": "doc", "citations": rows, "expectedVersion": "t1",
+            })
+        self.assertEqual(saved, result)
+        req.assert_called_once()
+        self.assertEqual(req.call_args.args[0], "/rest/v1/rpc/sync_word_document")
+        params = req.call_args.kwargs["json_body"]
+        self.assertEqual(params["p_expected"], "t1")
+        self.assertEqual([r["citation_key"] for r in params["p_citations"]], [c["citationId"] for c in rows])
 
     def test_long_paper_lookups_remain_ordered_and_bounded(self):
         ids = [str(i) for i in range(234)]
@@ -75,9 +78,9 @@ class MergeTargetTests(unittest.TestCase):
     def test_failed_citation_write_cannot_delete_previous_rows(self):
         with patch.object(db, "use_supabase", return_value=True), \
                 patch.object(db, "_paper_map_for_ids", return_value={"ok": {}}), \
-                patch.object(db, "request_supabase", side_effect=[[{"id": "doc"}], RuntimeError("fail")]) as req:
+                patch.object(db, "request_supabase", side_effect=RuntimeError("fail")) as req:
             with self.assertRaises(RuntimeError):
                 db.sync_document_citations(self.context, {
                     "wordDocumentId": "doc", "citations": [{"citationId": "key", "items": [{"paperId": "ok"}]}],
                 })
-        self.assertEqual([call.kwargs["method"] for call in req.call_args_list], ["POST", "POST"])
+        self.assertEqual([call.kwargs["method"] for call in req.call_args_list], ["POST"])

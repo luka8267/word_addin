@@ -6,7 +6,7 @@ For v0.3, verify the API and Word taskpane together before publishing the ZIP.
 Deploy the preview/save routes before distributing the new extension, then
 update the Streamlit package. Older v0.2 save requests remain supported. If
 rolling back, restore the previous download first; keep preview available for
-users who already installed v0.3. No schema migration is required.
+users who already installed v0.3. For 0.3.1 apply both bunken migrations in [the deployment guide](DEPLOYMENT.md) before updating the API.
 
 For an offline check with the repo's Playwright Chromium installation:
 
@@ -63,7 +63,7 @@ Required result:
 
 ## Browser extension smoke
 
-1. Open bunken and confirm the Chrome extension sidebar says the expected version, for example `ダウンロード版: v0.3.0`.
+1. Open bunken and confirm the Chrome extension sidebar says the expected version, for example `ダウンロード版: v0.3.1`.
 2. Download the ZIP and extract it.
 3. Open `chrome://extensions` or `brave://extensions`.
 4. Remove the old `bunken Web Importer` extension if installed.

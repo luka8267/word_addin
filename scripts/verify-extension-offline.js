@@ -72,6 +72,8 @@ async function verify(context) {
 async function main() {
   const context = await chromium.launchPersistentContext("", {
     headless: true, channel: "chromium", offline: true,
+    executablePath: process.env.CHROMIUM_PATH || undefined,
+    ignoreDefaultArgs: ["--disable-extensions"],
     args: ["--disable-extensions-except=" + dir, "--load-extension=" + dir],
   });
   try {

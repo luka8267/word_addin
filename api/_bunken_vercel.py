@@ -9,8 +9,12 @@ API_ROOT = Path(__file__).resolve().parents[1] / "bunkenn" / "word-app" / "api"
 if str(API_ROOT) not in sys.path:
     sys.path.insert(0, str(API_ROOT))
 
-from shared.bunken_service import build_bibliography_entry, build_in_text_citation
+from shared.apa_document import ApaDocument, apa_label
+from shared.bunken_service import (
+    build_bibliography_entry, build_in_text_citation, get_csl_style_path, paper_to_csl_json,
+)
 from shared.bunken_models import PaperSummary
+from shared.document_sync import SyncConflict
 from shared.custom_styles import format_custom, validate_custom_style
 from shared.data_access import (
     build_auth_diagnostics,
@@ -21,6 +25,7 @@ from shared.data_access import (
     login_with_password,
     merged_citation_targets,
     preview_extension_paper,
+    preview_notes,
     refresh_access_token,
     resolve_request_context,
     save_extension_paper,
@@ -57,6 +62,7 @@ class BunkenHandler(BaseHTTPRequestHandler):
     def json_response(self, value, status=200):
         body = json.dumps(value).encode("utf-8")
         self.send_response(status)
+        self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
@@ -69,8 +75,11 @@ class BunkenHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def handle_error(self, error):
+        if isinstance(error, SyncConflict):
+            self.json_response({"error": str(error), "code": "version_conflict"}, status=409)
+            return
         self.json_response(
-            {"error": str(error)},
+            {"error": str(error) if isinstance(error, (PermissionError, ValueError)) else "処理に失敗しました。再試行してください。"},
             status=401 if isinstance(error, PermissionError) else 400 if isinstance(error, ValueError) else 500,
         )
 
@@ -157,13 +166,24 @@ def handle_papers(handler):
             return
         handler.json_response({"version": "citation-context-sync-v1"})
         return
+    if req.params.get("preview"):
+        handler.json_response(preview_notes(resolve_request_context(req), req.params["preview"]))
+        return
+    offset = int(req.params.get("offset", "0"))
+    limit = int(req.params["limit"]) if "limit" in req.params else None
+    if offset < 0 or (limit is not None and not 1 <= limit <= 100):
+        raise ValueError("ページの範囲が正しくありません。")
     papers = search_user_papers(
         resolve_request_context(req),
         req.params.get("q", ""),
         tag=req.params.get("tag", ""),
         collection=req.params.get("collection", ""),
+        offset=offset, limit=limit + 1 if limit else None,
     )
-    handler.json_response({"items": [paper.to_dict() for paper in papers]})
+    handler.json_response({
+        "items": [paper.to_dict() for paper in papers[:limit]],
+        "nextOffset": offset + limit if limit and len(papers) > limit else None,
+    })
 
 
 def _load_format_papers(handler, req, paper_ids):
@@ -202,6 +222,7 @@ def handle_citations_format(handler):
     by_id = _load_format_papers(handler, req, paper_ids)
     if by_id is None:
         return
+    apa = _apa_document(style, custom, by_id)
     rendered_items = []
     for item, paper_id in zip(items, paper_ids):
         paper = by_id[paper_id]
@@ -217,12 +238,26 @@ def handle_citations_format(handler):
                 ),
             }
         )
+    if apa:
+        for rendered, item in zip(rendered_items, items):
+            key = str(rendered["paperId"])
+            rendered["referenceOrder"] = apa.rank[key]
+            if key in apa.suffix or key in apa.leads:
+                rendered["renderedText"] = apa_label(
+                    apa.items[key], item.get("locator"), apa.suffix.get(key, ""), apa.leads.get(key),
+                )
     handler.json_response(
         {
             "text": "; ".join(item["renderedText"] for item in rendered_items),
             "items": rendered_items,
         }
     )
+
+
+def _apa_document(style, custom, by_id):
+    if not custom and by_id and str(style).strip().lower() in ("apa", "apa.csl"):
+        return ApaDocument([paper_to_csl_json(paper) for paper in by_id.values()], get_csl_style_path("apa"))
+    return None
 
 
 def handle_bibliography_format(handler):
@@ -234,6 +269,10 @@ def handle_bibliography_format(handler):
     unique_ids = list(dict.fromkeys(paper_ids))
     by_id = _load_format_papers(handler, req, unique_ids)
     if by_id is None:
+        return
+    apa = _apa_document(style, custom, by_id)
+    if apa:
+        handler.json_response({"title": "References", "paperIds": apa.order, "entries": apa.entries()})
         return
     papers = [by_id[paper_id] for paper_id in unique_ids]
     handler.json_response(

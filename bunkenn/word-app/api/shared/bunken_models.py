@@ -15,5 +15,12 @@ class PaperSummary:
     publisher: str = ""
     item_type: str = "journalArticle"
 
+    item_id: str | None = None
+    author_list: list[dict] | None = None
+    url: str = ""
+
     def to_dict(self) -> dict:
-        return asdict(self)
+        result = asdict(self)
+        result.pop("author_list")
+        result.pop("url")
+        return result

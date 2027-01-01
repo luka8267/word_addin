@@ -1,5 +1,6 @@
 {
   "scripts": {
+    "test": "node --test tests/test_*.js",
     "build": "node scripts/build-vercel-static.js",
     "verify:extension-offline": "node scripts/verify-extension-offline.js",
     "verify:extension-pages": "node scripts/verify-extension-playwright-pages.js"

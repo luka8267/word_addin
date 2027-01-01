@@ -5,7 +5,7 @@ const test = require("node:test");
 const { JSDOM } = require("jsdom");
 
 const dir = path.join(__dirname, "../bunkenn/word-app/static");
-const source = fs.readFileSync(path.join(dir, "taskpane.js"), "utf8");
+const source = require("./taskpane_source");
 const html = fs.readFileSync(path.join(dir, "taskpane.html"), "utf8");
 
 function setup(t, {

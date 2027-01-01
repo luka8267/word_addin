@@ -5,7 +5,7 @@ const test = require("node:test");
 const { JSDOM } = require("jsdom");
 
 const root = path.resolve(__dirname, "..");
-const source = fs.readFileSync(path.join(root, "bunkenn/word-app/static/taskpane.js"), "utf8");
+const source = require("./taskpane_source");
 const html = fs.readFileSync(path.join(root, "bunkenn/word-app/static/taskpane.html"), "utf8");
 const dom = new JSDOM(html, { url: "https://example.test", runScripts: "outside-only" });
 dom.window.Office = { onReady() {} };

@@ -6,7 +6,7 @@ const { JSDOM } = require("jsdom");
 
 const dir = path.join(__dirname, "../bunkenn/word-app/static");
 const html = fs.readFileSync(path.join(dir, "taskpane.html"), "utf8");
-const source = fs.readFileSync(path.join(dir, "taskpane.js"), "utf8");
+const source = require("./taskpane_source");
 
 function setup(t, failure = "") {
   const dom = new JSDOM(html, { url: "https://example.test", runScripts: "outside-only" });

@@ -78,17 +78,17 @@ class ExtensionMetadataTests(unittest.TestCase):
         def request(path, **kwargs):
             if kwargs.get("method") == "POST":
                 writes.append((path, kwargs["json_body"]))
-                return [{"id": "i1", **kwargs["json_body"]}] if path.endswith("/items") else {}
+                return {"id": "i1", "updated_at": "v1"}
             return []
         context = {"userId": "u1", "access_token": "test"}
         with patch.object(data_access, "use_supabase", return_value=True), patch.object(data_access, "request_supabase", side_effect=request), patch.object(data_access, "urlopen", return_value=response_for(MESSAGE)):
             result = data_access.save_extension_paper(context, {"url": "https://example.test/doi/10.1021/jp953141+", "title": "Browser title"})
         self.assertTrue(result["saved"])
-        creators = next(body for path, body in writes if path.endswith("/creators"))
+        creators = writes[0][1]["p_authors"]
         self.assertEqual(creators[0]["first_name"], "Leonardo")
         self.assertEqual(creators[0]["last_name"], "Lo Presti")
         self.assertIsNone(creators[0]["literal_name"])
-        self.assertTrue(all(path in {"/rest/v1/items", "/rest/v1/creators"} for path, _ in writes))
+        self.assertEqual([path for path, _ in writes], ["/rest/v1/rpc/create_library_item"])
 
     def test_duplicate_save_never_updates_or_deletes_existing_data(self):
         def request(path, **kwargs):

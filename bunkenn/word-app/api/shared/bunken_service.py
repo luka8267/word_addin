@@ -2,6 +2,8 @@ import os
 import re
 
 from .bunken_models import PaperSummary
+from .apa_document import apa_label
+from .doi_utils import normalize_identifier as normalize_doi_value
 
 try:
     from citeproc import Citation, CitationItem, CitationStylesBibliography, CitationStylesStyle
@@ -41,8 +43,6 @@ ADDITIONAL_STYLES = {
 
 def build_in_text_citation(paper: PaperSummary, style: str, locator: str | None = None) -> str:
     normalized_style = normalize_style(style)
-    lead_author = author_year_label(paper.authors)
-    year = year_label(paper.year)
     if normalized_style in {"vancouver", "acs", "nature", "ieee", "american-chemical-society",
                             "american-medical-association", "plos", "science"}:
         locator_part = f", {locator}" if locator else ""
@@ -52,8 +52,7 @@ def build_in_text_citation(paper: PaperSummary, style: str, locator: str | None 
         if csl_text:
             return csl_text
         raise ValueError(f"引用様式 {normalized_style} を読み込めません。")
-    locator_part = f", {locator}" if locator else ""
-    return f"({lead_author}, {year}{locator_part})"
+    return apa_label(paper_to_csl_json(paper), locator)
 
 
 def build_bibliography_entry(paper: PaperSummary, style: str) -> str:
@@ -124,7 +123,8 @@ def paper_to_csl_json(paper: PaperSummary) -> dict:
         "page": paper.pages or "",
         "publisher": paper.publisher or "",
         "DOI": normalize_doi_value(paper.doi),
-        "author": parse_csl_authors(paper.authors),
+        "URL": paper.url,
+        "author": paper.author_list or parse_csl_authors(paper.authors),
     }
     if year:
         item["issued"] = {"date-parts": [[year]]}
@@ -251,11 +251,3 @@ def doi_suffix(doi: str | None, style: str) -> str:
     if style == "apa":
         return f" {doi_url}"
     return f" doi: {normalized}"
-
-
-def normalize_doi_value(doi: str | None) -> str:
-    normalized = (doi or "").strip()
-    for prefix in ("https://doi.org/", "http://doi.org/", "doi:"):
-        if normalized.lower().startswith(prefix):
-            normalized = normalized[len(prefix):].strip()
-    return normalized

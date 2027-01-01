@@ -32,7 +32,7 @@ class SupabaseStub:
         params = kwargs.get("query_params") or {}
         method = kwargs.get("method", "GET")
 
-        if path == "/rest/v1/paper_items_view" and method == "GET":
+        if path in ("/rest/v1/paper_items_view", "/rest/v1/rpc/search_word_library") and method == "GET":
             ids_filter = params.get("id", "")
             rows = [
                 {
@@ -69,14 +69,9 @@ class SupabaseStub:
                 return [row for row in rows if row["id"] in wanted]
             return rows
 
-        if path == "/rest/v1/documents" and method == "POST":
-            return [{"id": "doc-db-id"}]
-
-        if path == "/rest/v1/document_citations" and method == "DELETE":
-            return {}
-
-        if path == "/rest/v1/document_citations" and method == "POST":
-            return {}
+        if path == "/rest/v1/rpc/sync_word_document" and method == "POST":
+            return {"documentId": "doc-db-id", "syncedAt": "now", "synced": True,
+                    "citationCount": len(kwargs["json_body"]["p_citations"])}
 
         raise AssertionError(f"Unexpected request: {path} {kwargs}")
 
@@ -139,7 +134,7 @@ class AddinDataAccessTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 data_access.search_user_papers({"userId": "user-1"}, "")
 
-    def test_search_user_papers_uses_paper_items_view(self):
+    def test_search_user_papers_is_scoped_and_paged(self):
         stub = SupabaseStub()
         with patch.object(data_access, "use_supabase", return_value=True), patch.object(
             data_access,
@@ -150,9 +145,9 @@ class AddinDataAccessTests(unittest.TestCase):
 
         self.assertEqual([paper.id for paper in papers], ["paper-2", "paper-1"])
         path, kwargs = stub.calls[0]
-        self.assertEqual(path, "/rest/v1/paper_items_view")
-        self.assertEqual(kwargs["query_params"]["user_id"], "eq.user-1")
-        self.assertIn("title.ilike.*alpha*", kwargs["query_params"]["or"])
+        self.assertEqual(path, "/rest/v1/rpc/search_word_library")
+        self.assertEqual(kwargs["bearer_token"], AUTH_CONTEXT["access_token"])
+        self.assertEqual(kwargs["query_params"]["p_query"], "alpha")
 
     def test_sync_document_citations_writes_document_and_citations(self):
         stub = SupabaseStub()
@@ -189,19 +184,15 @@ class AddinDataAccessTests(unittest.TestCase):
         self.assertEqual(result["documentId"], "doc-db-id")
         self.assertEqual(result["citationCount"], 1)
         self.assertTrue(result["syncedAt"])
-        citation_post = [
-            kwargs
-            for path, kwargs in stub.calls
-            if path == "/rest/v1/document_citations"
-            and kwargs.get("method") == "POST"
-        ][0]
-        self.assertEqual(citation_post["json_body"][0]["document_id"], "doc-db-id")
+        citation_post, = [kwargs for path, kwargs in stub.calls if kwargs.get("method") == "POST"]
+        self.assertEqual(citation_post["json_body"]["p_word_id"], "word-doc-1")
+        row, = citation_post["json_body"]["p_citations"]
         self.assertEqual(
-            citation_post["json_body"][0]["citation_items"],
+            row["citation_items"],
             [{"paperId": "paper-1", "locator": "p. 10", "referenceNumber": 1}],
         )
         self.assertEqual(
-            citation_post["json_body"][0]["context_text"],
+            row["context_text"],
             "この論文では重要な知見が示されている[1]。",
         )
 
@@ -281,33 +272,18 @@ class ExtensionSaveTests(unittest.TestCase):
                 if (kwargs.get("query_params") or {}).get("select") == "display_order":
                     return [{"display_order": 41}]
                 return []
-            if path == "/rest/v1/items" and kwargs.get("method") == "POST":
-                body = kwargs["json_body"]
+            if path == "/rest/v1/rpc/create_library_item" and kwargs.get("method") == "POST":
+                body = kwargs["json_body"]["p_fields"]
                 self.assertEqual(body["user_id"], "user-1")
                 self.assertEqual(body["title"], "A Useful Paper")
                 self.assertEqual(body["doi"], "10.1000/example")
                 self.assertEqual(body["publication_title"], "Journal A")
                 self.assertEqual(body["extra"]["legacy_display_order"], "42")
-                return [{"id": "item-1", **body}]
-            if path == "/rest/v1/creators" and kwargs.get("method") == "POST":
-                self.assertEqual(
-                    kwargs["json_body"],
-                    [
-                        {
-                            "item_id": "item-1",
-                            "creator_type": "author",
-                            "literal_name": "Alpha",
-                            "position": 1,
-                        },
-                        {
-                            "item_id": "item-1",
-                            "creator_type": "author",
-                            "literal_name": "Beta",
-                            "position": 2,
-                        },
-                    ],
-                )
-                return {}
+                self.assertEqual(kwargs["json_body"]["p_authors"], [
+                    {"literal_name": "Alpha"}, {"literal_name": "Beta"},
+                ])
+                self.assertEqual(kwargs["bearer_token"], AUTH_CONTEXT["access_token"])
+                return {"id": "item-1", "updated_at": "v1"}
             raise AssertionError(f"Unexpected request: {path} {kwargs}")
 
         payload = {
@@ -337,7 +313,8 @@ class ExtensionSaveTests(unittest.TestCase):
         self.assertEqual(result["pdfCandidates"], ["https://example.org/paper.pdf"])
         self.assertEqual(result["pdf"]["reason"], "not_pdf")
         self.assertEqual(result["missingMetadata"], ["巻", "号", "ページ"])
-        self.assertIn("/rest/v1/items", [path for path, _ in calls])
+        self.assertEqual([path for path, opts in calls if opts.get("method") == "POST"],
+                         ["/rest/v1/rpc/create_library_item"])
 
     def test_extension_save_enriches_title_only_payload_from_doi_metadata(self):
         def stub_request(path, **kwargs):
@@ -346,18 +323,16 @@ class ExtensionSaveTests(unittest.TestCase):
                 return []
             if path == "/rest/v1/paper_items_view" and params.get("select") == "display_order":
                 return [{"display_order": 5}]
-            if path == "/rest/v1/items" and kwargs.get("method") == "POST":
-                body = kwargs["json_body"]
+            if path == "/rest/v1/rpc/create_library_item" and kwargs.get("method") == "POST":
+                body = kwargs["json_body"]["p_fields"]
                 self.assertEqual(body["title"], "Crossref Title")
                 self.assertEqual(body["publication_title"], "Crossref Journal")
                 self.assertEqual(body["year"], 2026)
                 self.assertEqual(body["doi"], "10.1000/example")
                 self.assertEqual(body["volume"], "12")
                 self.assertEqual(body["extra"]["legacy_display_order"], "6")
-                return [{"id": "item-1", **body}]
-            if path == "/rest/v1/creators" and kwargs.get("method") == "POST":
-                self.assertEqual(kwargs["json_body"][0]["literal_name"], "Jane Smith")
-                return {}
+                self.assertEqual(kwargs["json_body"]["p_authors"][0]["literal_name"], "Jane Smith")
+                return {"id": "item-1", "updated_at": "v1"}
             raise AssertionError(f"Unexpected request: {path} {kwargs}")
 
         with patch.object(data_access, "use_supabase", return_value=True), patch.object(
@@ -420,7 +395,7 @@ class ExtensionSaveTests(unittest.TestCase):
         self.assertFalse(result["saved"])
         self.assertTrue(result["duplicate"])
         self.assertEqual(result["itemId"], "item-1")
-        self.assertNotIn("/rest/v1/items", [path for path, _ in calls])
+        self.assertFalse(any(opts.get("method") == "POST" for _, opts in calls))
 
     def test_extension_save_matches_duplicate_doi_url_variants(self):
         doi_filters = []
@@ -471,21 +446,21 @@ class ExtensionSaveTests(unittest.TestCase):
                 if (kwargs.get("query_params") or {}).get("select") == "display_order":
                     return []
                 return []
-            if path == "/rest/v1/items" and kwargs.get("method") == "POST":
-                body = kwargs["json_body"]
+            if path == "/rest/v1/rpc/create_library_item" and kwargs.get("method") == "POST":
+                body = kwargs["json_body"]["p_fields"]
                 self.assertEqual(body["volume"], "8")
                 self.assertEqual(body["issue"], "2")
                 self.assertEqual(body["pages"], "11-19")
                 self.assertEqual(body["publisher"], "Publisher From Page")
-                return [{"id": "item-1", **body}]
-            if path == "/rest/v1/attachments" and kwargs.get("method") == "POST":
+                return {"id": "item-1", "updated_at": "v1"}
+            if path == "/rest/v1/rpc/add_library_file" and kwargs.get("method") == "POST":
                 body = kwargs["json_body"]
-                self.assertEqual(body["item_id"], "item-1")
-                self.assertEqual(body["user_id"], "user-1")
-                self.assertEqual(body["kind"], "pdf")
-                self.assertEqual(body["content_type"], "application/pdf")
-                self.assertTrue(body["storage_path"].endswith(".pdf"))
-                return {}
+                self.assertEqual(body["p_item"], "item-1")
+                self.assertEqual(kwargs["bearer_token"], AUTH_CONTEXT["access_token"])
+                self.assertEqual(body["p_kind"], "pdf")
+                self.assertEqual(body["p_file"]["content_type"], "application/pdf")
+                self.assertTrue(body["p_file"]["path"].endswith(".pdf"))
+                return "new-version"
             raise AssertionError(f"Unexpected request: {path} {kwargs}")
 
         def stub_upload(path, body, content_type, context):
@@ -527,7 +502,7 @@ class ExtensionSaveTests(unittest.TestCase):
         self.assertEqual(len(uploads), 1)
         self.assertEqual(uploads[0][1], b"%PDF-1.7 fake")
         self.assertEqual(uploads[0][2], "application/pdf")
-        self.assertIn("/rest/v1/attachments", [path for path, _ in calls])
+        self.assertIn("/rest/v1/rpc/add_library_file", [path for path, _ in calls])
 
     def test_extension_save_requires_authenticated_context(self):
         with patch.object(data_access, "use_supabase", return_value=True):

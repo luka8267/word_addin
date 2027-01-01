@@ -1,5 +1,16 @@
 # Deployment
 
+## Word同期と文献管理の連携
+
+この版は bunken リポジトリの新しいDB関数を使用します。リリース前に [移行・検証手順](https://github.com/luka8267/bunken/blob/main/docs/INTEGRITY_RELEASE.md) を確認し、バックアップ後に 20270101000100、20270101000200 を順に適用してください。Vercel上のAPIとタスクペインを同じ版に更新します。移行前のDBには同期できません。
+
+- 文献検索は100件ずつ表示します。タグ、コレクションだけの検索にも対応します。
+- 選択文献のメモは開いたときに読み込みます。文書設定にメモをコピーしません。PDFのページはファイル先頭から数えた位置です。
+- 同期に失敗したら文書を保存し「未同期の引用を再送」を使います。別の端末や bunken で更新された場合は、比較欄を確認するまでDBの版を置き換えません。手元の文書を正とする場合のみ確認欄にチェックを入れてください。
+- APAでは複数文献を文書全体の参考文献順で表示します。著者名が団体名として登録されている場合はそのまま表示します。氏名が正しく出ない場合は bunken の構造化した姓・名を確認してください。
+
+両リポジトリを隣に配置し、`python scripts/check-library-contract.py ../bunken` を実行すると共通モジュール、テストデータ、依存バージョン、RPC名、Chrome拡張のファイル構成を照合できます。
+
 ## Production Host
 
 The Word add-in is deployed on Vercel. Vercel serves the static task pane and

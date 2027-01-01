@@ -7,7 +7,8 @@ import re
 import sqlite3
 import socket
 import uuid
-from datetime import datetime, timezone
+from .document_sync import save_snapshot, sync_parameters
+from .paging import Page, read_pages
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -16,6 +17,7 @@ from urllib.parse import quote, unquote, urlencode, urljoin, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from .bunken_models import PaperSummary
+from .doi_utils import DOI_RE as DOI_PATTERN, normalize_identifier as normalize_doi
 
 
 DB_PATH = Path(os.getenv("BUNKEN_DB_PATH", str(Path(__file__).resolve().parents[3] / "papers.db")))
@@ -41,7 +43,6 @@ LEGACY_PAPER_SELECT_COLUMNS = "id,title,authors,journal,year,doi,user_id,status"
 EXTENSION_PAPER_SELECT_COLUMNS = PAPER_SELECT_COLUMNS + ",item_id,pdf_path,supporting_path"
 PDF_STORAGE_BUCKET = os.getenv("BUNKEN_PDF_STORAGE_BUCKET", "paper-pdfs")
 MAX_EXTENSION_PDF_BYTES = int(os.getenv("BUNKEN_EXTENSION_MAX_PDF_BYTES", str(25 * 1024 * 1024)))
-DOI_PATTERN = re.compile(r"10\.\d{4,9}/[-._;+()/:<>A-Z0-9]+", re.IGNORECASE)
 SUPABASE_AUTH_ERROR_MARKERS = (
     "bad_jwt",
     "invalid jwt",
@@ -64,21 +65,6 @@ def decode_jwt_payload_unverified(token: str) -> dict:
     except Exception:
         return {}
 
-
-
-def normalize_doi(value: str | None) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    text = unquote(text)
-    text = re.sub(r"^doi:\s*", "", text, flags=re.IGNORECASE).strip()
-    text = re.sub(r"^(?:https?://)?(?:dx\.)?doi\.org/", "", text, flags=re.IGNORECASE).strip()
-    text = text.strip(". ,;\t\r\n")
-    match = DOI_PATTERN.search(text)
-    doi = match.group(0).rstrip(". ,;") if match else text
-    if re.match(r"https?://(?:www\.)?degruyter(?:brill)?\.com/", str(value), re.IGNORECASE):
-        doi = re.sub(r"/html$", "", doi, flags=re.IGNORECASE)
-    return doi
 
 
 def doi_lookup_values(value: str | None) -> list[str]:
@@ -510,6 +496,8 @@ def paper_from_mapping(item: dict) -> PaperSummary:
         pages=item.get("pages", "") or "",
         publisher=item.get("publisher", "") or "",
         item_type=item.get("item_type", "") or "journalArticle",
+        item_id=item.get("item_id"),
+        url=item.get("url") or "",
     )
 
 
@@ -571,7 +559,10 @@ def request_supabase(
     try:
         with urlopen(request, timeout=15) as response:
             raw = response.read().decode("utf-8")
-            return json.loads(raw) if raw else {}
+            data = json.loads(raw) if raw else {}
+            if prefer == "count=exact" and isinstance(data, list):
+                return Page(data, response.headers.get("Content-Range", ""))
+            return data
     except HTTPError as error:
         error_body = error.read().decode("utf-8", errors="replace")
         if is_supabase_auth_error(error.code, error_body):
@@ -680,70 +671,21 @@ def supabase_request_auth(context: dict[str, str]) -> dict[str, str | None]:
     return {"api_key": SUPABASE_ADMIN_KEY, "bearer_token": None}
 
 
-def fetch_reference_ids_for_tag(context: dict[str, str], tag_name: str) -> set[str]:
-    normalized = (tag_name or "").strip()
-    if not normalized or not use_supabase():
-        return set()
-    user_id = context.get("userId", "")
-    auth = supabase_request_auth(context)
-    tags = request_supabase(
-        "/rest/v1/tags",
-        query_params={"select": "id", "user_id": f"eq.{user_id}", "name": f"ilike.*{normalized}*"},
-        bearer_token=auth["bearer_token"],
-        api_key=auth["api_key"],
+def preview_notes(context, item_id):
+    user_id = context.get("userId")
+    if not user_id or not context.get("access_token") or not use_supabase():
+        raise PermissionError("Authentication required")
+    rows = request_supabase(
+        "/rest/v1/paper_items_view", query_params={
+            "select": "notes,pdf_path,status", "item_id": f"eq.{uuid.UUID(item_id)}",
+            "user_id": f"eq.{user_id}", "limit": "1",
+        }, **supabase_request_auth(context),
     )
-    tag_ids = [str(row["id"]) for row in tags or [] if row.get("id")]
-    if not tag_ids:
-        return set()
-    tag_csv = ",".join(tag_ids)
-    paper_tags = request_supabase(
-        "/rest/v1/paper_tags",
-        query_params={"select": "paper_id", "tag_id": f"in.({tag_csv})"},
-        bearer_token=auth["bearer_token"],
-        api_key=auth["api_key"],
-    )
-    item_tags = request_supabase(
-        "/rest/v1/item_tags",
-        query_params={"select": "item_id", "tag_id": f"in.({tag_csv})"},
-        bearer_token=auth["bearer_token"],
-        api_key=auth["api_key"],
-    )
-    ids = {str(row.get("paper_id")) for row in paper_tags or [] if row.get("paper_id")}
-    ids.update(str(row.get("item_id")) for row in item_tags or [] if row.get("item_id"))
-    return ids
-
-
-def fetch_reference_ids_for_collection(context: dict[str, str], collection_name: str) -> set[str]:
-    normalized = (collection_name or "").strip()
-    if not normalized or not use_supabase():
-        return set()
-    user_id = context.get("userId", "")
-    auth = supabase_request_auth(context)
-    collections = request_supabase(
-        "/rest/v1/collections",
-        query_params={"select": "id", "user_id": f"eq.{user_id}", "name": f"ilike.*{normalized}*"},
-        bearer_token=auth["bearer_token"],
-        api_key=auth["api_key"],
-    )
-    collection_ids = [str(row["id"]) for row in collections or [] if row.get("id")]
-    if not collection_ids:
-        return set()
-    collection_csv = ",".join(collection_ids)
-    paper_links = request_supabase(
-        "/rest/v1/collection_papers",
-        query_params={"select": "paper_id", "collection_id": f"in.({collection_csv})"},
-        bearer_token=auth["bearer_token"],
-        api_key=auth["api_key"],
-    )
-    item_links = request_supabase(
-        "/rest/v1/collection_items",
-        query_params={"select": "item_id", "collection_id": f"in.({collection_csv})"},
-        bearer_token=auth["bearer_token"],
-        api_key=auth["api_key"],
-    )
-    ids = {str(row.get("paper_id")) for row in paper_links or [] if row.get("paper_id")}
-    ids.update(str(row.get("item_id")) for row in item_links or [] if row.get("item_id"))
-    return ids
+    if not rows or rows[0].get("status") == TRASH_STATUS:
+        raise ValueError("文献が見つかりません。")
+    notes = rows[0].get("notes") or ""
+    return {"notes": notes[:4000] + ("…" if len(notes) > 4000 else ""),
+            "hasPdf": bool(rows[0].get("pdf_path"))}
 
 
 def search_user_papers(
@@ -751,57 +693,25 @@ def search_user_papers(
     query: str,
     tag: str = "",
     collection: str = "",
+    *, offset=0, limit=None,
 ) -> list[PaperSummary]:
     user_id = context.get("userId", "")
-
     if use_supabase():
         if not user_id or not context.get("access_token"):
             raise PermissionError("Authentication required")
-        normalized_query = (query or "").strip()
         params = {
-            "select": PAPER_SELECT_COLUMNS,
-            "user_id": f"eq.{user_id}",
-            "order": "display_order.asc.nullslast,id.asc",
+            "select": PAPER_SELECT_COLUMNS + ",item_id", "order": "display_order.asc.nullslast,id.asc",
+            "p_query": query.strip(), "p_tag": tag.strip(), "p_collection": collection.strip(),
         }
-        if normalized_query:
-            escaped_query = normalized_query.replace("%", r"\%").replace(",", r"\,")
-            or_parts = [
-                f"title.ilike.*{escaped_query}*",
-                f"authors.ilike.*{escaped_query}*",
-                f"journal.ilike.*{escaped_query}*",
-                f"doi.ilike.*{escaped_query}*",
-            ]
-            if normalized_query.isdigit():
-                or_parts.append(f"year.eq.{normalized_query}")
-            params["or"] = f"({','.join(or_parts)})"
-        auth = supabase_request_auth(context)
-        try:
-            rows = request_supabase(
-                "/rest/v1/paper_items_view",
-                query_params=params,
-                bearer_token=auth["bearer_token"],
-                api_key=auth["api_key"],
-            )
-        except RuntimeError as error:
-            if not is_missing_metadata_column_error(error):
-                raise
-            params["select"] = LEGACY_PAPER_SELECT_COLUMNS
-            rows = request_supabase(
-                "/rest/v1/paper_items_view",
-                query_params=params,
-                bearer_token=auth["bearer_token"],
-                api_key=auth["api_key"],
-            )
-        allowed_ids = None
-        if tag:
-            allowed_ids = fetch_reference_ids_for_tag(context, tag)
-        if collection:
-            collection_ids = fetch_reference_ids_for_collection(context, collection)
-            allowed_ids = collection_ids if allowed_ids is None else allowed_ids & collection_ids
-        if allowed_ids is not None:
-            rows = [row for row in rows if str(row.get("id")) in allowed_ids]
+        rows = read_pages(request_supabase, "/rest/v1/rpc/search_word_library", params,
+                          start=offset, maximum=limit, **supabase_request_auth(context))
         return [paper_from_mapping(row) for row in rows if row.get("status") != TRASH_STATUS]
 
+    papers = _local_search(user_id, query)
+    return papers[offset:offset + limit if limit is not None else None]
+
+
+def _local_search(user_id, query):
     if use_sqlite():
         normalized_query = f"%{(query or '').strip()}%"
         with get_connection() as connection:
@@ -845,7 +755,7 @@ def search_user_papers(
     ]
 
 
-def fetch_papers_by_ids(context: dict[str, str], paper_ids: list[str]) -> list[PaperSummary]:
+def fetch_papers_by_ids(context: dict[str, str], paper_ids: list[str], *, with_authors=True) -> list[PaperSummary]:
     if not paper_ids:
         return []
 
@@ -853,7 +763,7 @@ def fetch_papers_by_ids(context: dict[str, str], paper_ids: list[str]) -> list[P
         return [
             paper
             for start in range(0, len(paper_ids), 100)
-            for paper in fetch_papers_by_ids(context, paper_ids[start:start + 100])
+            for paper in fetch_papers_by_ids(context, paper_ids[start:start + 100], with_authors=with_authors)
         ]
     user_id = context.get("userId", "")
     csv_ids = ",".join(paper_ids)
@@ -863,13 +773,13 @@ def fetch_papers_by_ids(context: dict[str, str], paper_ids: list[str]) -> list[P
             raise PermissionError("Authentication required")
         auth = supabase_request_auth(context)
         params = {
-            "select": PAPER_SELECT_COLUMNS,
-            "user_id": f"eq.{user_id}",
+            "select": PAPER_SELECT_COLUMNS + ",item_id" + (",url" if with_authors else ""),
+            "user_id": f"eq.{user_id}", "order": "id.asc",
             "id": f"in.({csv_ids})",
         }
         try:
-            rows = request_supabase(
-                "/rest/v1/paper_items_view",
+            rows = read_pages(
+                request_supabase, "/rest/v1/paper_items_view",
                 query_params=params,
                 bearer_token=auth["bearer_token"],
                 api_key=auth["api_key"],
@@ -878,13 +788,33 @@ def fetch_papers_by_ids(context: dict[str, str], paper_ids: list[str]) -> list[P
             if not is_missing_metadata_column_error(error):
                 raise
             params["select"] = LEGACY_PAPER_SELECT_COLUMNS
-            rows = request_supabase(
-                "/rest/v1/paper_items_view",
+            rows = read_pages(
+                request_supabase, "/rest/v1/paper_items_view",
                 query_params=params,
                 bearer_token=auth["bearer_token"],
                 api_key=auth["api_key"],
             )
         by_id = {str(row["id"]): paper_from_mapping(row) for row in rows if row.get("status") != TRASH_STATUS}
+        # Keep compound family names and literal organization names intact.
+        item_map = {str(r["item_id"]): str(r["id"]) for r in rows
+                    if r.get("item_id") and str(r["id"]) in by_id}
+        if with_authors and item_map:
+            authors = read_pages(request_supabase, "/rest/v1/creators", {
+                "select": "item_id,first_name,last_name,literal_name",
+                "creator_type": "eq.author", "item_id": "in.(" + ",".join(item_map) + ")",
+                "order": "item_id.asc,position.asc,id.asc",
+            }, **auth)
+            for author in authors:
+                paper = by_id[item_map[author["item_id"]]]
+                if author.get("literal_name"):
+                    name = {"literal": author["literal_name"]}
+                else:
+                    name = {"family": author.get("last_name") or author.get("first_name") or ""}
+                    if author.get("first_name") and author.get("last_name"):
+                        name["given"] = author["first_name"]
+                if paper.author_list is None:
+                    paper.author_list = []
+                paper.author_list.append(name)
         return [by_id[paper_id] for paper_id in paper_ids if paper_id in by_id]
 
     if use_sqlite():
@@ -1035,65 +965,35 @@ def create_extension_item(context: dict[str, str], source: dict) -> dict | None:
     for field in ("volume", "issue", "pages", "publisher"):
         if source.get(field):
             payload[field] = source[field]
-    rows = request_supabase(
-        "/rest/v1/items",
-        method="POST",
-        json_body=payload,
-        bearer_token=auth["bearer_token"],
-        api_key=auth["api_key"],
-        prefer="resolution=ignore-duplicates,return=representation" if source.get("reviewed") else "return=representation",
-    )
-    if not rows:
-        return None
-    item = rows[0]
-    creator_rows = [
-        {
-            "item_id": item["id"],
-            "creator_type": "author",
-            "literal_name": author,
-            "position": index,
-        }
-        for index, author in enumerate(source.get("authors") or [], start=1)
-    ]
+    authors = [{"literal_name": author} for author in source.get("authors") or []]
     if source.get("authorDetails"):
-        creator_rows = [
-            {"item_id": item["id"], "creator_type": "author", "position": index,
-             "first_name": author.get("given") or None, "last_name": author.get("family") or None,
+        authors = [
+            {"first_name": author.get("given") or None, "last_name": author.get("family") or None,
              "literal_name": author.get("literal") or None}
-            for index, author in enumerate(source["authorDetails"], start=1)
+            for author in source["authorDetails"]
         ]
-    if creator_rows:
-        try:
-            request_supabase(
-                "/rest/v1/creators", method="POST", json_body=creator_rows,
-                bearer_token=auth["bearer_token"], api_key=auth["api_key"], prefer="return=minimal",
-            )
-        except (RuntimeError, OSError):
-            if not source.get("reviewed"):
-                raise
-            item["authorWarning"] = True
-    return item
+    result = request_supabase(
+        "/rest/v1/rpc/create_library_item", method="POST",
+        json_body={"p_fields": payload, "p_authors": authors, "p_files": {}}, **auth,
+    )
+    if result == {}:
+        return None
+    if not isinstance(result, dict) or not result.get("id") or not result.get("updated_at"):
+        raise RuntimeError("文献の登録結果を確認できません。")
+    return result
 
 
 def create_extension_attachment(context: dict[str, str], item_id: str, storage_path: str, pdf_url: str, kind="pdf") -> None:
-    user_id = context.get("userId", "")
-    auth = supabase_request_auth(context)
-    request_supabase(
-        "/rest/v1/attachments",
-        method="POST",
-        json_body={
-            "item_id": item_id,
-            "user_id": user_id,
-            "kind": kind,
-            "storage_path": storage_path,
-            "filename": Path(urlparse(pdf_url).path).name or "paper.pdf",
+    saved = request_supabase(
+        "/rest/v1/rpc/add_library_file", method="POST",
+        json_body={"p_item": item_id, "p_kind": kind, "p_file": {
+            "path": storage_path, "filename": Path(urlparse(pdf_url).path).name or "paper.pdf",
             "content_type": "application/pdf",
             "title": "Supporting Information" if kind == "supporting" else "PDF from Chrome extension",
-        },
-        bearer_token=auth["bearer_token"],
-        api_key=auth["api_key"],
-        prefer="return=minimal",
+        }}, **supabase_request_auth(context),
     )
+    if not saved:
+        raise RuntimeError("添付ファイルの保存結果を確認できません。")
 
 
 def _require_extension_auth(context):
@@ -1104,9 +1004,8 @@ def _require_extension_auth(context):
 
 
 def _extension_options(context, table, columns, order):
-    return request_supabase(
-        f"/rest/v1/{table}",
-        query_params={"select": columns, "user_id": f"eq.{context['userId']}", "order": order},
+    return read_pages(request_supabase, f"/rest/v1/{table}",
+        query_params={"select": columns, "user_id": f"eq.{context['userId']}", "order": order + ",id.asc"},
         **supabase_request_auth(context),
     )
 
@@ -1236,7 +1135,16 @@ def _save_extension_file(context, item_id, kind, candidates, already_attached):
                 continue
             path = make_extension_pdf_storage_path(context["userId"], item_id, candidate)
             storage_upload(path, pdf_bytes, "application/pdf", context)
-            create_extension_attachment(context, item_id, path, candidate, kind)
+            try:
+                create_extension_attachment(context, item_id, path, candidate, kind)
+            except RuntimeError as exc:
+                # No cleanup on timeouts: the commit may have succeeded. Only
+                # remove our unique upload after an explicit admission conflict.
+                if "attachment_conflict" not in str(exc):
+                    raise
+                request_supabase(f"/storage/v1/object/{PDF_STORAGE_BUCKET}", method="DELETE",
+                                 json_body={"prefixes": [path]}, **supabase_request_auth(context))
+                return {**result, "reason": "already_attached"}
             return {**result, "saved": True, "storagePath": path, "reason": "ok"}
         except (ValueError, RuntimeError, OSError):
             # The item may already exist: do not report that the entire save failed.
@@ -1287,8 +1195,6 @@ def save_extension_paper(context: dict[str, str], payload: dict) -> dict:
         raise ValueError("別の保存処理と重なりました。ページ情報を更新して登録状況を確認してください。")
     item_id = str(item.get("item_id") or item["id"])
     warnings = []
-    if item.get("authorWarning"):
-        warnings.append("著者の登録を確認できませんでした。文献詳細で著者を確認してください。")
     classified = False
     if collection_id or tags:
         try:
@@ -1309,21 +1215,9 @@ def save_extension_paper(context: dict[str, str], payload: dict) -> dict:
     }
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _citation_item_payload(item: dict) -> dict:
-    return {
-        "paperId": str(item.get("paperId") or ""),
-        "locator": item.get("locator") or None,
-        "referenceNumber": item.get("referenceNumber"),
-    }
-
-
 def _paper_map_for_ids(context: dict[str, str], paper_ids: list[str]) -> dict[str, PaperSummary]:
     unique_ids = list(dict.fromkeys(str(paper_id) for paper_id in paper_ids if paper_id))
-    return {paper.id: paper for paper in fetch_papers_by_ids(context, unique_ids)}
+    return {paper.id: paper for paper in fetch_papers_by_ids(context, unique_ids, with_authors=False)}
 
 
 def list_document_citations(context: dict[str, str], word_document_id: str) -> dict:
@@ -1352,20 +1246,26 @@ def list_document_citations(context: dict[str, str], word_document_id: str) -> d
         return {"document": None, "citations": []}
 
     document = document_rows[0]
-    citation_rows = request_supabase(
-        "/rest/v1/document_citations",
+    citation_rows = read_pages(
+        request_supabase, "/rest/v1/document_citations",
         query_params={
             "select": (
                 "id,citation_key,word_control_id,citation_items,rendered_text,"
                 "context_text,sort_order,updated_at"
             ),
             "document_id": f"eq.{document['id']}",
-            "order": "sort_order.asc,created_at.asc",
+            "order": "sort_order.asc,created_at.asc,id.asc",
         },
         bearer_token=auth["bearer_token"],
         api_key=auth["api_key"],
     )
-    citation_list = citation_rows if isinstance(citation_rows, list) else []
+    citation_list = citation_rows
+    if len(citation_rows) >= 500:
+        current = request_supabase("/rest/v1/documents", query_params={
+            "select": "updated_at", "id": f"eq.{document['id']}", "user_id": f"eq.{user_id}",
+        }, **auth)
+        if not current or current[0].get("updated_at") != document.get("updated_at"):
+            raise ValueError("取得中に引用が変わりました。もう一度読み込んでください。")
     paper_ids = []
     for row in citation_list:
         for item in row.get("citation_items") or []:
@@ -1416,11 +1316,11 @@ def merged_citation_targets(context, missing_ids):
     """Return confirmed merge paths only, never infer a match from titles."""
     if not use_supabase() or not context.get("access_token") or not context.get("userId"):
         return []
-    history = request_supabase(
-        "/rest/v1/duplicate_merge_backups",
+    history = read_pages(
+        request_supabase, "/rest/v1/duplicate_merge_backups",
         query_params={
             "select": "duplicate_paper_id,duplicate_item_id,keeper_paper_id,old_title:duplicate_snapshot->>title",
-            "user_id": f"eq.{context['userId']}", "order": "created_at.desc", "limit": "1000",
+            "user_id": f"eq.{context['userId']}", "order": "created_at.desc,id.desc",
         },
         **supabase_request_auth(context),
     )
@@ -1479,98 +1379,5 @@ def sync_document_citations(context: dict[str, str], payload: dict) -> dict:
     ids = {str(item["paperId"]) for citation in citations for item in citation["items"]}
     if ids and ids.difference(_paper_map_for_ids(context, sorted(ids))):
         raise ValueError("取得できない引用文献があります。参考文献を更新して統合先を確認してください。")
-    auth = supabase_request_auth(context)
-    now = _utc_now_iso()
-    document_rows = request_supabase(
-        "/rest/v1/documents",
-        method="POST",
-        query_params={"on_conflict": "user_id,word_document_id"},
-        json_body={
-            "user_id": user_id,
-            "word_document_id": word_document_id,
-            "title": str(payload.get("title") or "")[:500],
-            "citation_style": str(payload.get("style") or "vancouver"),
-            "locale": str(payload.get("locale") or "ja-JP"),
-            "updated_at": now,
-        },
-        bearer_token=auth["bearer_token"],
-        api_key=auth["api_key"],
-        prefer="resolution=merge-duplicates,return=representation",
-    )
-    if not isinstance(document_rows, list) or not document_rows:
-        raise RuntimeError("Document sync did not return a document row")
-
-    document_id = str(document_rows[0]["id"])
-    citation_rows = []
-    for index, citation in enumerate(citations):
-        citation_key = str(citation.get("citationId") or "").strip()
-        if not citation_key:
-            continue
-        items = [
-            _citation_item_payload(item)
-            for item in citation.get("items", [])
-            if item and item.get("paperId")
-        ]
-        if not items:
-            continue
-        citation_rows.append(
-            {
-                "document_id": document_id,
-                "citation_key": citation_key,
-                "word_control_id": str(citation.get("controlId") or ""),
-                "citation_items": items,
-                "rendered_text": str(citation.get("renderedText") or ""),
-                "context_text": str(citation.get("contextText") or "")[:2000],
-                "sort_order": int(citation.get("sortOrder") or index + 1),
-                "updated_at": now,
-            }
-        )
-
-    if citation_rows:
-        request_supabase(
-            "/rest/v1/document_citations",
-            method="POST",
-            query_params={"on_conflict": "document_id,citation_key"},
-            json_body=citation_rows,
-            bearer_token=auth["bearer_token"],
-            api_key=auth["api_key"],
-            prefer="resolution=merge-duplicates,return=minimal",
-        )
-
-    # Prune only after all current entries were saved successfully.
-    obsolete = {"document_id": f"eq.{document_id}", "updated_at": f"lt.{now}"}
-    joined_keys = ",".join(keys)
-    if len(joined_keys) <= 4000:
-        if keys:
-            obsolete["citation_key"] = f"not.in.({joined_keys})"
-        request_supabase("/rest/v1/document_citations", method="DELETE", query_params=obsolete, **auth)
-    else:
-        # Splitting a NOT IN filter could delete the other batch's citations.
-        # Instead, identify stale rows and delete only their explicit IDs.
-        current = set(keys)
-        stale = []
-        offset = 0
-        while True:
-            rows = request_supabase(
-                "/rest/v1/document_citations",
-                query_params={**obsolete, "select": "id,citation_key", "order": "id.asc",
-                              "limit": "500", "offset": str(offset)}, **auth,
-            )
-            if not rows:
-                break
-            stale.extend(str(row["id"]) for row in rows if row["citation_key"] not in current)
-            offset += len(rows)
-            if len(rows) < 500:
-                break
-        for start in range(0, len(stale), 100):
-            request_supabase(
-                "/rest/v1/document_citations", method="DELETE",
-                query_params={**obsolete, "id": f"in.({','.join(stale[start:start + 100])})"}, **auth,
-            )
-
-    return {
-        "synced": True,
-        "documentId": document_id,
-        "citationCount": len(citation_rows),
-        "syncedAt": now,
-    }
+    return save_snapshot(request_supabase, supabase_request_auth(context),
+                         sync_parameters(payload, word_document_id, citations))

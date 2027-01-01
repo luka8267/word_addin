@@ -36,6 +36,8 @@ class ExtensionReviewTests(unittest.TestCase):
         self.assertEqual(kwargs["bearer_token"], USER["access_token"])
         table = path.split("/")[-1]
         if method == "GET":
+            if table == "search_word_library":
+                return self.existing
             self.assertEqual(query_params["user_id"], "eq.user")
             if table == "paper_items_view":
                 if query_params["select"] == "display_order":
@@ -44,12 +46,14 @@ class ExtensionReviewTests(unittest.TestCase):
             return {"tags": self.tags, "collections": self.collections}[table]
         self.assertEqual(method, "POST")
         self.calls.append((table, json_body))
-        if table == "items":
-            self.assertIn("ignore-duplicates", kwargs["prefer"])
-            if json_body["id"] in self.items:
-                return []
-            self.items[json_body["id"]] = json_body
-            return [json_body]
+        if table == "add_library_file":
+            return "new-version"
+        if table == "create_library_item":
+            item = json_body["p_fields"]
+            if item["id"] in self.items:
+                return {}
+            self.items[item["id"]] = item
+            return {"id": item["id"], "updated_at": "v1"}
         if table == "tags":
             for tag in json_body:
                 if tag["name"] not in [entry["name"] for entry in self.tags]:
@@ -112,12 +116,12 @@ class ExtensionReviewTests(unittest.TestCase):
         self.assertEqual(result["title"], "Edited")
         self.assertEqual([c.args[0] for c in self.download.call_args_list], [PDF, SUPPORT])
         writes = dict(self.calls)
-        self.assertEqual(writes["creators"][0]["literal_name"], "New name")
-        self.assertEqual(writes["creators"][1]["last_name"], "Lo Presti")
+        self.assertEqual(writes["create_library_item"]["p_authors"][0]["literal_name"], "New name")
+        self.assertEqual(writes["create_library_item"]["p_authors"][1]["last_name"], "Lo Presti")
         self.assertEqual(writes["collection_items"]["collection_id"], COLLECTION)
         self.assertEqual([r["tag_id"] for r in writes["item_tags"]], ["31", "32"])
-        self.assertEqual([r["kind"] for table, r in self.calls if table == "attachments"], ["pdf", "supporting"])
-        self.assertEqual(writes["attachments"]["item_id"], result["itemId"])
+        self.assertEqual([r["p_kind"] for table, r in self.calls if table == "add_library_file"], ["pdf", "supporting"])
+        self.assertEqual(writes["add_library_file"]["p_item"], result["itemId"])
 
     def test_same_title_different_doi_does_not_attach_to_old_item(self):
         self.existing = [{**PAPER, "item_id": "i1", "doi": "10.1234/other"}]
@@ -148,7 +152,7 @@ class ExtensionReviewTests(unittest.TestCase):
         self.crossref.return_value = {"abstract": "Public abstract"}
         review = db.preview_extension_paper(USER, {**PAPER, "reviewed": False})
         db.save_extension_paper(USER, {**review["preview"], "reviewed": True})
-        self.assertEqual(dict(self.calls)["items"]["abstract_note"], "Public abstract")
+        self.assertEqual(dict(self.calls)["create_library_item"]["p_fields"]["abstract_note"], "Public abstract")
 
     def test_stale_preview_and_wrong_existing_item_are_safe(self):
         self.existing = [{**PAPER, "id": "p1", "item_id": "i1"}]
@@ -171,7 +175,7 @@ class ExtensionReviewTests(unittest.TestCase):
         self.assertTrue(result["pdf"]["saved"])
         self.assertEqual(result["supporting"]["reason"], "already_attached")
         self.download.assert_called_once_with(PDF)
-        self.assertEqual([t for t, _ in self.calls], ["attachments"])
+        self.assertEqual([t for t, _ in self.calls], ["add_library_file"])
 
     def test_racing_saves_use_one_primary_key_and_never_auto_attach(self):
         db.save_extension_paper(USER, PAPER)

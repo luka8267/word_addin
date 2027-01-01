@@ -1,3 +1,4 @@
+const test = require("node:test");
 const assert = require("node:assert/strict");
 const { JSDOM } = require("jsdom");
 const parserDocument = new JSDOM("").window.document;
@@ -379,3 +380,9 @@ testExpiredAuthDetection();
 testAuthenticatedUiState();
 testVersionLine();
 console.log("Chrome extension extraction tests passed");
+
+test("shared DOI fixtures match both Python clients", () => {
+  for (const [input, expected] of require("./doi_cases.json")) {
+    assert.equal(normalizeDoi(input), expected);
+  }
+});
