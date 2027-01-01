@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import socket
+import unicodedata
 import uuid
 from .document_sync import save_snapshot, sync_parameters
 from .paging import Page, read_pages
@@ -688,14 +689,33 @@ def preview_notes(context, item_id):
             "hasPdf": bool(rows[0].get("pdf_path"))}
 
 
+def quick_paper_query(query):
+    """Parse the task pane's free text without changing literal API/repair searches."""
+    text = " ".join(unicodedata.normalize("NFKC", query).split())
+    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+        return text[1:-1], None
+    if re.match(r"^(?:https?://|(?:dx\.)?doi\.org/|doi:|10\.\d{4,9}/)", text, re.I):
+        doi = normalize_doi(text)
+        if DOI_PATTERN.fullmatch(doi):
+            return doi, None
+    terms = text.split()
+    if len(terms) > 1:
+        for position in (-1, 0):
+            if re.fullmatch(r"[12][0-9]{3}", terms[position]):
+                year = terms.pop(position)
+                return " ".join(terms), year
+    return text, None
+
+
 def search_user_papers(
     context: dict[str, str],
     query: str,
     tag: str = "",
     collection: str = "",
-    *, offset=0, limit=None,
+    *, offset=0, limit=None, quick=False,
 ) -> list[PaperSummary]:
     user_id = context.get("userId", "")
+    query, year = quick_paper_query(query) if quick else (query, None)
     if use_supabase():
         if not user_id or not context.get("access_token"):
             raise PermissionError("Authentication required")
@@ -703,11 +723,16 @@ def search_user_papers(
             "select": PAPER_SELECT_COLUMNS + ",item_id", "order": "display_order.asc.nullslast,id.asc",
             "p_query": query.strip(), "p_tag": tag.strip(), "p_collection": collection.strip(),
         }
+        if year:
+            # PostgREST filters the table-valued RPC before offset and limit.
+            params["year"] = f"eq.{year}"
         rows = read_pages(request_supabase, "/rest/v1/rpc/search_word_library", params,
                           start=offset, maximum=limit, **supabase_request_auth(context))
         return [paper_from_mapping(row) for row in rows if row.get("status") != TRASH_STATUS]
 
     papers = _local_search(user_id, query)
+    if year:
+        papers = [paper for paper in papers if str(paper.year) == year]
     return papers[offset:offset + limit if limit is not None else None]
 
 
@@ -725,10 +750,12 @@ def _local_search(user_id, query):
                     OR title LIKE ?
                     OR authors LIKE ?
                     OR journal LIKE ?
+                    OR doi LIKE ?
+                    OR CAST(year AS TEXT) = ?
                   )
                 ORDER BY COALESCE(display_order, id)
                 """,
-                (user_id or "1", normalized_query, normalized_query, normalized_query, normalized_query),
+                (user_id or "1", *([normalized_query] * 5), (query or "").strip()),
             ).fetchall()
         return [
             PaperSummary(
@@ -752,6 +779,8 @@ def _local_search(user_id, query):
         if normalized_query in paper.title.lower()
         or normalized_query in paper.authors.lower()
         or normalized_query in paper.journal.lower()
+        or normalized_query in (paper.doi or "").lower()
+        or normalized_query == str(paper.year)
     ]
 
 

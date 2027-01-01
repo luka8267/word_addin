@@ -14,6 +14,14 @@ on Vercel.
 
 両リポジトリを隣に配置し、`python scripts/check-library-contract.py ../bunken` を実行すると共通モジュール、テストデータ、依存バージョン、RPC名、Chrome拡張のファイル構成を照合できます。
 
+## Wordで文献を探して引用する
+
+1. アドイン内で文字を入力していないときに `/` を押すと検索欄に移動します。入力を止めると自動で検索します。Enter ですぐに検索できます。
+2. `Suzuki 2024` や `２０２４　鈴木` のように、先頭または末尾に発行年を加えられます。年を含むタイトルをそのまま探す場合は `"Report 2024"` と入力してください。DOI の URL も貼り付けられます。
+3. `絞り込み` でタグやコレクションを指定します。検索欄の × や Esc は検索語だけを消します。`すべて解除` で絞り込みも解除できます。
+4. ↓ で検索結果に移り、↑ ↓ で候補を移動して Enter で選択します。選択しただけでは文書は変更されません。`引用設定へ` で様式とページ番号を確認し、`本文に引用を挿入` を押します。`検索に戻る` で検索語を保ったまま戻れます。
+5. 現在の設定ですぐに挿入する場合は、候補にフォーカスした状態で Ctrl + Enter（Mac は ⌘ + Enter）、またはダブルクリックを使います。文書の編集や整合性確認が進行中のときは、そちらを先に完了してください。
+
 ## Deployment
 
 - [Deployment without localhost](docs/DEPLOYMENT.md)
@@ -190,7 +198,11 @@ Reference: [Microsoft Learn - Sideload Office Add-ins from a network share](http
 
 ```powershell
 python -m unittest discover -s tests -v
-node --test tests/test_taskpane_styles.js tests/test_taskpane_citation_editor.js
+npm ci --ignore-scripts
+npm test
+npx playwright install chromium --no-shell
+npm run verify:taskpane-offline
+npm run verify:extension-offline
 python -m json.tool chrome_extension\manifest.json
 node --check chrome_extension\popup.js
 node tests\test_chrome_extension.js

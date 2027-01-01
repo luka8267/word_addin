@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import sys
 import unittest
 from pathlib import Path
@@ -51,6 +52,57 @@ class DocumentTests(unittest.TestCase):
         ]):
             paper, = db.fetch_papers_by_ids(USER, ["legacy"])
         self.assertEqual(api.build_in_text_citation(paper, "apa"), "(Lo Presti, 2024)")
+
+    def test_quick_query_parses_year_and_doi_but_supports_literal_titles(self):
+        for query, expected in [
+            ("Ｓｕｚｕｋｉ　２０２４", ("Suzuki", "2024")),
+            ("2024 鈴木 一郎", ("鈴木 一郎", "2024")),
+            ("2024", ("2024", None)),
+            ('"Title 2024"', ("Title 2024", None)),
+            ("title 2024 edition", ("title 2024 edition", None)),
+            ("DOI: 10.1234/ABC", ("10.1234/ABC", None)),
+            ("https://doi.org/10.1234%2Fabc?source=test", ("10.1234/abc", None)),
+        ]:
+            self.assertEqual(db.quick_paper_query(query), expected)
+
+    def test_local_quick_search_filters_owner_and_year_before_offset(self):
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.row_factory = sqlite3.Row
+        connection.execute("CREATE TABLE papers (user_id, id, title, authors, year, journal, doi, display_order)")
+        connection.executemany(
+            "INSERT INTO papers VALUES (?, ?, 'Title', 'Suzuki', ?, 'Journal', ?, ?)",
+            [("owner", 1, 2023, None, 1), ("other", 2, 2024, None, 2),
+             ("owner", 3, 2024, "10.1234/article", 3), ("owner", 4, 2024, None, 4)],
+        )
+        with (patch.object(db, "use_supabase", return_value=False),
+              patch.object(db, "use_sqlite", return_value=True),
+              patch.object(db, "get_connection", return_value=connection)):
+            for term, offset, expected in [("Suzuki 2024", 1, "4"), ("https://doi.org/10.1234/article", 0, "3"),
+                                           ("2023", 0, "1")]:
+                papers = db.search_user_papers(USER, term, quick=True, offset=offset, limit=1)
+                self.assertEqual([paper.id for paper in papers], [expected])
+
+    def test_task_pane_filters_year_before_page_without_changing_repair(self):
+        request = Mock()
+        params = {"q": "Suzuki 2024", "match": "quick", "tag": "t",
+                  "collection": "Lab", "offset": "100", "limit": "100"}
+        request.request_parts.return_value.params = params
+        with (patch.object(api, "resolve_request_context", return_value=USER),
+              patch.object(db, "use_supabase", return_value=True),
+              patch.object(db, "request_supabase", return_value=Page([], "*/100")) as read):
+            api.handle_papers(request)
+            self.assertEqual(read.call_args.kwargs["bearer_token"], USER["access_token"])
+            query = read.call_args.kwargs["query_params"]
+            for key, expected in {"p_query": "Suzuki", "year": "eq.2024", "p_tag": "t", "p_collection": "Lab",
+                                  "offset": "100", "limit": "101"}.items():
+                self.assertEqual(query[key], expected)
+            request.request_parts.return_value.params = {"q": "Suzuki 2024"}
+            read.return_value = Page([], "*/0")
+            api.handle_papers(request)
+            query = read.call_args.kwargs["query_params"]
+            self.assertEqual(query["p_query"], "Suzuki 2024")
+            self.assertNotIn("year", query)
 
     def test_server_filters_before_page_and_continues_under_lower_caps(self):
         rows = [{"id": str(i), "title": str(i)} for i in range(1001)]

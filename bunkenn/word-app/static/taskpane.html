@@ -30,13 +30,12 @@
         margin: 0;
         width: 100%;
         min-height: 100vh;
-        padding: 10px 10px 16px;
+        padding: 0;
         font-family: "Segoe UI", "Hiragino Sans", sans-serif;
         background: var(--bg);
         color: var(--text);
-        overflow-x: hidden;
       }
-      main { width: 100%; max-width: 100%; overflow-x: hidden; }
+      main { width: 100%; padding: 0 10px; }
       .header {
         position: sticky;
         top: 0;
@@ -45,7 +44,7 @@
         justify-content: space-between;
         gap: 10px;
         align-items: center;
-        margin: -10px -10px 10px;
+        margin: 0 -10px 8px;
         padding: 12px 12px 10px;
         border-bottom: 1px solid var(--line);
         background: rgba(255, 255, 255, 0.96);
@@ -64,6 +63,7 @@
         white-space: nowrap;
       }
       .badge.ready { background: var(--primary-soft); border-color: #a7dcd3; color: var(--primary); }
+      .header:has(.ready) .subtitle { display: none; }
       .card {
         width: 100%;
         max-width: 100%;
@@ -91,7 +91,7 @@
         border-color: #80c9bd;
         box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.12);
       }
-      .message, .status { margin: 10px 0 12px; font-size: 12px; color: var(--muted); }
+      .message, .status { margin: 10px 0 12px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
       .status {
         overflow-wrap: anywhere;
         max-height: 30vh;
@@ -99,8 +99,13 @@
         position: sticky;
         bottom: 0;
         z-index: 9;
-        margin: 10px -10px -16px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        margin: 10px -10px 0;
         padding: 9px 12px;
+        padding-bottom: max(9px, env(safe-area-inset-bottom));
         border-top: 1px solid var(--line);
         background: rgba(255, 255, 255, 0.96);
       }
@@ -165,7 +170,7 @@
       .inline-row { display: flex; gap: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; min-width: 0; }
       .inline-row > * { min-width: 0; }
       .inline-row.start { align-items: center; }
-      .user-line { margin: 0; font-size: 12px; color: var(--muted); }
+      .user-line { margin: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
       .toggle-button {
         width: auto;
         min-height: 30px;
@@ -181,8 +186,8 @@
       .toggle-button:hover, .button.ghost:hover { border-color: #a7dcd3; background: var(--panel); }
       .collapsible.hidden { display: none; }
       @media (max-width: 330px) {
-        body { padding-left: 8px; padding-right: 8px; }
-        .header { margin-left: -8px; margin-right: -8px; }
+        main { padding-inline: 8px; }
+        .header, .status { margin-inline: -8px; }
         .inline-row.start { display: grid; grid-template-columns: 1fr; }
         .toggle-button { width: 100%; }
       }
@@ -207,6 +212,50 @@
       #bibliography-card .button + .button { margin-top: 6px; }
       #submission-copy { margin-top: 10px; }
       details > summary { cursor: pointer; font-size: 12px; margin: 8px 0; }
+      :is(button, summary, input):focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+      :is(button, input, summary) { scroll-margin-block: 78px; }
+      .search-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; }
+      .search-top h2 { margin: 0; }
+      .search-top .toggle-button { width: auto; }
+      #jump-citation { width: auto; flex: none; }
+      #citation-heading { scroll-margin-top: 70px; }
+      #app-card, #sync-state { padding: 8px 10px; margin-bottom: 8px; }
+      #app-card .inline-row { flex-wrap: nowrap; }
+      #logout-button { width: auto; padding: 7px 9px; flex: none; font-size: 12px; }
+      #sync-note { margin: 0; }
+      #retry-sync { margin-top: 8px; }
+      .query { display: flex; align-items: center; position: relative; }
+      .query input { min-width: 0; min-height: 42px; padding-right: 42px; font: inherit; font-size: 14px; margin: 0; }
+      .query input::-webkit-search-cancel-button { display: none; }
+      #clear-keyword {
+        position: absolute; right: 1px; width: 40px; height: 40px; font-size: 21px; color: var(--primary);
+        border: 0; background: transparent; border-radius: 6px; cursor: pointer;
+      }
+      #clear-keyword:hover { background: var(--primary-soft); }
+      .filter-tools { display: flex; align-items: baseline; gap: 4px; }
+      .filter-tools details { min-width: 0; flex: 1; }
+      .filter-tools summary { color: var(--primary); font-size: 13px; font-weight: 600; line-height: 24px; }
+      #clear-filters { color: var(--primary); cursor: pointer; background: none; border: none; font-size: 12px; padding: 6px; }
+      .filter-tools:has(details[open]) { display: block; }
+      #search-message, #library-message { margin: 1px 0 5px; line-height: 1.55; }
+      #search-message[data-error] { color: var(--danger); }
+      .key-help { font-size: 11.5px; color: var(--muted); margin: 0; line-height: 1.7; }
+      .paper-list { max-height: clamp(195px, 44vh, 480px); overflow-y: auto; grid-template-columns: minmax(0, 1fr); }
+      .paper-list:not(:empty) { margin-top: 8px; padding: 4px; }
+      .paper-list .paper-item { scroll-margin-block: 5px; }
+      .paper-list .paper-item.selected { border-color: var(--primary); box-shadow: inset 3px 0 var(--primary); }
+      .paper-list .paper-item.selected .paper-pills::before {
+        content: "選択中"; font-size: 11px; font-weight: 700; color: var(--primary); align-self: center;
+      }
+      .paper-list .paper-title { line-height: 1.45; }
+      .paper-list .paper-meta { font-size: 12px; line-height: 1.45; }
+      .paper-list .button.secondary { color: #85500c; }
+      @media (pointer: coarse) {
+        .key-help { display: none; }
+        #search-card input, #locator-input { font-size: 16px; }
+        #search-card :is(button, input), .filter-tools summary, .toggle-button, .button { min-height: 44px; }
+        .filter-tools summary { line-height: 44px; margin: 0; }
+      }
     </style>
   </head>
   <body>
@@ -221,19 +270,18 @@
 
       <section id="auth-card" class="card">
         <h2>ログイン</h2>
-        <input id="email-input" type="email" placeholder="メールアドレス" />
-        <input id="password-input" type="password" placeholder="パスワード" />
-        <button id="login-button" class="button primary">bunkenn にログイン</button>
-        <p id="auth-message" class="message">bunkenn のアカウントでログインすると、その人の文献だけが表示されます。</p>
+        <form id="login-form" method="post">
+          <input required id="email-input" type="email" autocomplete="username" aria-label="メールアドレス" placeholder="メールアドレス" />
+          <input required id="password-input" type="password" autocomplete="current-password" aria-label="パスワード" placeholder="パスワード" />
+          <button id="login-button" type="submit" class="button primary">bunken にログイン</button>
+        </form>
+        <p id="auth-message" class="message">bunken のアカウントで文献を表示します。</p>
       </section>
 
-      <section id="app-card" class="card hidden">
+      <section id="app-card" class="card hidden" aria-label="アカウント">
         <div class="inline-row">
-          <div>
-            <h2>アカウント</h2>
-            <p id="user-message" class="user-line"></p>
-          </div>
-          <button id="logout-button" class="button ghost" style="width:auto; padding:10px 14px;">ログアウト</button>
+          <p id="user-message" class="user-line"></p>
+          <button id="logout-button" class="button ghost" type="button">ログアウト</button>
         </div>
       </section>
 
@@ -254,43 +302,54 @@
         <button id="delete-citation-button" class="button ghost" type="button">引用全体を削除</button>
       </section>
 
-      <section id="search-card" class="card hidden">
-        <div class="inline-row start">
-          <div>
-            <h2>文献検索</h2>
-          </div>
+      <section id="search-card" class="card hidden" role="search" aria-label="文献検索">
+        <div class="search-top">
+          <h2>文献検索</h2>
           <button id="refresh-papers-button" class="toggle-button" type="button">更新</button>
         </div>
-        <input id="search-input" placeholder="例: Suzuki 2024 / DOI / 年" />
-        <div class="inline-row start">
-          <input id="tag-filter-input" placeholder="タグで絞り込み" />
-          <input id="collection-filter-input" placeholder="コレクションで絞り込み" />
+        <div class="query">
+          <input id="search-input" type="search" autocomplete="off" enterkeyhint="search" aria-label="文献の検索語"
+            aria-keyshortcuts="/" aria-controls="search-results" aria-describedby="search-help"
+            placeholder="例　Suzuki 2024、DOI のURL" />
+          <button id="clear-keyword" type="button" aria-label="検索語を消去" title="検索語を消去（Esc）" hidden>×</button>
         </div>
-        <p id="search-message" class="message">タイトル、著者、雑誌名、DOI、年、タグ、コレクションで検索できます。</p>
-        <div id="search-results" class="list"></div>
+        <div class="filter-tools">
+          <details id="paper-filters">
+            <summary>絞り込み<span id="filter-count"></span></summary>
+            <input id="tag-filter-input" aria-label="タグ" autocomplete="off" placeholder="タグ" />
+            <input id="collection-filter-input" aria-label="コレクション" autocomplete="off" placeholder="コレクション" />
+          </details>
+          <button id="clear-filters" type="button" hidden>すべて解除</button>
+        </div>
+        <p id="search-message" class="message" role="status">タイトル、著者、雑誌名、DOI、年で検索できます。</p>
+        <p class="key-help" id="search-help">/ で検索　↓ ↑ で移動　Enter で選択<br>文献上で Ctrl / ⌘ ＋ Enter で引用を挿入</p>
+        <div id="search-results" class="list paper-list" role="group" aria-label="検索結果"></div>
       </section>
 
       <section id="library-card" class="card hidden">
         <div class="inline-row start">
           <div>
             <h2>文献一覧</h2>
-            <p id="library-message" class="message">通常は閉じたままにして、必要なときだけ開けます。</p>
+            <p id="library-message" class="message" role="status">タグ・コレクションの絞り込みも反映します。</p>
           </div>
-          <button id="library-toggle-button" class="toggle-button" type="button">一覧を開く</button>
+          <button id="library-toggle-button" class="toggle-button" type="button" aria-controls="library-panel" aria-expanded="false">一覧を開く</button>
         </div>
         <div id="library-panel" class="collapsible hidden">
-          <div id="library-results" class="list"></div>
+          <div id="library-results" class="list paper-list" role="group" aria-label="文献一覧"></div>
         </div>
       </section>
 
       <section id="citation-card" class="card hidden">
-        <h2>引用挿入</h2>
+        <div class="search-top">
+          <h2 id="citation-heading" tabindex="-1">引用挿入</h2>
+          <button id="jump-search" class="toggle-button" type="button">検索に戻る</button>
+        </div>
         <details id="paper-preview" hidden>
           <summary>選択文献のメモ・PDF</summary>
           <p id="paper-links"></p>
           <div id="paper-notes" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:14em;overflow:auto"></div>
         </details>
-        <p id="selection-message" class="message">文献を選ぶと本文に引用を挿入できます。</p>
+        <p id="selection-message" class="message" role="status">文献を選ぶと本文に引用を挿入できます。</p>
         <label for="style-select">引用様式</label>
         <select id="style-select">
           <option value="vancouver">Vancouver</option>
@@ -347,7 +406,7 @@
           <input id="custom-style-input" placeholder="例 american-chemical-society" />
           <p class="message">インストール済みのCSL様式を使用します。</p>
         </details>
-        <input id="locator-input" placeholder="ページ番号・位置: 例 p. 25 / pp. 10-12" />
+        <input id="locator-input" aria-label="ページ番号・位置" placeholder="ページ番号・位置: 例 p. 25 / pp. 10-12" />
         <button id="insert-citation-button" class="button primary">本文に引用を挿入</button>
         <div class="inline-row start" style="margin-top:10px;">
           <button id="load-selected-citation-button" class="toggle-button" type="button">選択中の引用を編集</button>
@@ -398,12 +457,15 @@
         </div>
       </section>
 
-      <footer id="status" class="status" role="status" aria-live="polite">Word と接続中です。</footer>
+      <footer class="status">
+        <span id="status" role="status" aria-live="polite">Word と接続中です。</span>
+        <button id="jump-citation" class="toggle-button" type="button" hidden>引用設定へ</button>
+      </footer>
     </main>
     <script src="./submission-copy.js?v=1"></script>
     <script src="./sync-panel.js?v=1"></script>
-    <script src="./paper-search.js?v=1"></script>
+    <script src="./paper-search.js?v=2"></script>
     <script src="./paper-preview.js?v=1"></script>
-    <script src="./taskpane.js?v=sync-v2"></script>
+    <script src="./taskpane.js?v=search-v3"></script>
   </body>
 </html>

@@ -25,6 +25,7 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: npx playwright install --with-deps chromium --no-shell
+      - run: npm run verify:taskpane-offline
       - run: npm run verify:extension-offline
       - uses: actions/checkout@v4
         with:

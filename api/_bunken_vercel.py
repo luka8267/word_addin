@@ -179,6 +179,7 @@ def handle_papers(handler):
         tag=req.params.get("tag", ""),
         collection=req.params.get("collection", ""),
         offset=offset, limit=limit + 1 if limit else None,
+        quick=req.params.get("match") == "quick",
     )
     handler.json_response({
         "items": [paper.to_dict() for paper in papers[:limit]],

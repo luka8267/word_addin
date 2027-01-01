@@ -30,7 +30,6 @@
     editingStyleId: "",
     stylePreviewVersion: 0,
     stylePreviewTimerId: null,
-    searchTimerId: null,
     citationSelectionTimerId: null,
     citationSelectionVersion: 0,
     selectedPaper: null,
@@ -135,6 +134,12 @@
   }
 
   function saveAuthState(auth) {
+    if (!auth || state.auth?.accessToken !== auth.accessToken) {
+      resetSearch();
+      state.selectedPaper = null;
+      selectionMessage.textContent = "文献を選ぶと本文に引用を挿入できます。";
+      globalThis.bunkenPreview?.show(null);
+    }
     state.auth = auth;
     if (auth) {
       localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(auth));
@@ -149,11 +154,9 @@
     if (state.auth && state.auth.accessToken) {
       headers["X-Bunken-Access-Token"] = state.auth.accessToken;
     }
-    if (state.auth && state.auth.userId) {
-      headers["X-Bunken-User-Id"] = state.auth.userId;
-      headers["X-Bunken-Username"] = state.auth.username || "";
-      headers["X-Bunken-Email"] = state.auth.email || "";
-    }
+    // The server resolves profile fields from the token. Sending a display
+    // name as a header would make fetch reject Japanese names before dispatch.
+    if (state.auth?.userId) headers["X-Bunken-User-Id"] = state.auth.userId;
     return headers;
   }
 
@@ -377,6 +380,8 @@
     searchInput.disabled = disabled;
     tagFilterInput.disabled = disabled;
     collectionFilterInput.disabled = disabled;
+    document.getElementById("clear-keyword").disabled = disabled;
+    document.getElementById("clear-filters").disabled = disabled;
     refreshPapersButton.disabled = !state.isReady || state.isBusy || !authenticated;
     libraryToggleButton.disabled = !state.isReady || state.isBusy || !authenticated;
     documentCitationsToggleButton.disabled = !state.isReady || state.isBusy || !authenticated;
@@ -392,6 +397,8 @@
     styleSuperscript.disabled = disabled || styleKindSelect.value !== "numeric";
     locatorInput.disabled = editingDisabled;
     insertCitationButton.disabled = editingDisabled || !state.selectedPaper;
+    document.getElementById("jump-citation").hidden = !authenticated || !state.selectedPaper;
+    document.getElementById("jump-search").disabled = disabled;
     loadSelectedCitationButton.disabled = disabled;
     saveCitationLocatorButton.disabled = editingDisabled || !state.editingCitationControlId;
     addPaperToCitationButton.disabled = editingDisabled || !state.editingCitationControlId || !state.selectedPaper;
@@ -523,14 +530,19 @@
     return normalizeChemicalBondText(text);
   }
 
-  function renderPaperList(container, papers, chooseRepair) {
-    container.innerHTML = "";
+  function renderPaperList(container, papers, chooseRepair, append = false) {
+    if (!append) container.replaceChildren();
     for (const paper of papers) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "paper-item";
-      if (!chooseRepair && state.selectedPaper && state.selectedPaper.id === paper.id) {
-        button.classList.add("selected");
+      if (!chooseRepair) {
+        const selected = state.selectedPaper?.id === paper.id;
+        button.classList.toggle("selected", selected);
+        button.setAttribute("aria-pressed", String(selected));
+        button.setAttribute("aria-keyshortcuts", "Control+Enter Meta+Enter");
+        button.dataset.paperId = paper.id;
+        button.tabIndex = container.childElementCount ? -1 : 0;
       }
       button.innerHTML = `
         <strong class="paper-title"></strong>
@@ -554,22 +566,37 @@
         container.appendChild(button);
         continue;
       }
-      button.addEventListener("click", function () {
-        state.selectedPaper = paper;
-        globalThis.bunkenPreview?.show(paper, fetchJson);
-        selectionMessage.textContent = selectedPaperMessage(paper);
-        renderResults();
-        renderLibraryResults();
-        updateDisabledState();
+      // Keep focus, scroll position and the native double-click target intact.
+      function choosePaper(insert) {
+        if (!state.isReady || state.isBusy || !state.auth?.accessToken || !button.isConnected) return;
+        if (state.selectedPaper !== paper) {
+          state.selectedPaper = paper;
+          globalThis.bunkenPreview?.show(paper, fetchJson);
+          selectionMessage.textContent = selectedPaperMessage(paper);
+          for (const list of [searchResults, libraryResults]) {
+            for (const entry of list.querySelectorAll(".paper-item")) {
+              const selected = entry.dataset.paperId === String(paper.id);
+              entry.classList.toggle("selected", selected);
+              entry.setAttribute("aria-pressed", String(selected));
+            }
+          }
+          updateDisabledState();
+        }
+        if (insert && !insertCitationButton.disabled) void insertSelectedPaperCitation(paper);
+      }
+      button.addEventListener("focus", () => {
+        const old = container.querySelector('.paper-item[tabindex="0"]');
+        if (old) old.tabIndex = -1;
+        button.tabIndex = 0;
       });
-      button.addEventListener("dblclick", function () {
-        state.selectedPaper = paper;
-        globalThis.bunkenPreview?.show(paper, fetchJson);
-        selectionMessage.textContent = selectedPaperMessage(paper);
-        renderResults();
-        renderLibraryResults();
-        updateDisabledState();
-        void insertSelectedPaperCitation(paper);
+      button.addEventListener("click", () => choosePaper(false));
+      button.addEventListener("dblclick", () => choosePaper(true));
+      button.addEventListener("keydown", event => {
+        if (event.key !== "Enter" || (!event.ctrlKey && !event.metaKey)) return;
+        event.preventDefault();
+        if (!event.repeat && !event.isComposing && event.keyCode !== 229 && !event.shiftKey && !event.altKey) {
+          choosePaper(true);
+        }
       });
       container.appendChild(button);
     }
@@ -611,16 +638,9 @@
     return `選択中: ${paperTitleText(paper.title)}${doiPart}`;
   }
 
-  function renderResults() {
-    renderPage(searchResults, state.results, searchMessage);
-  }
-
-  function renderLibraryResults() {
-    renderPage(libraryResults, state.libraryResults, libraryMessage);
-  }
-
   function renderLibraryState() {
     libraryPanel.classList.toggle("hidden", !state.isLibraryOpen);
+    libraryToggleButton.setAttribute("aria-expanded", String(state.isLibraryOpen));
     libraryToggleButton.textContent = state.isLibraryOpen ? "一覧を閉じる" : "一覧を開く";
   }
 
@@ -1185,6 +1205,8 @@
     const response = await fetch(url, requestInit);
     if (!response.ok) {
       const payload = await response.json().catch(() => null);
+      // A cancelled request must never invalidate a newer session.
+      if (requestInit.signal?.aborted) throw new DOMException("Cancelled", "AbortError");
       if (response.status === 409 && Array.isArray(payload?.missingPaperIds) && payload.missingPaperIds.length) {
         const error = missingCitationPapersError(payload.missingPaperIds);
         error.targets = payload.mergeTargets || [];
@@ -1196,12 +1218,8 @@
       const detail = payload?.error ? ` - ${payload.error}` : "";
       if (/bad_jwt|invalid JWT|token signature is invalid/i.test(detail)) {
         saveAuthState(null);
-        state.results = [];
-        state.libraryResults = [];
-        state.selectedPaper = null;
-        renderResults();
-        renderLibraryResults();
-        throw new Error("ログイン情報が古くなっています。もう一度ログインしてください。");
+        authMessage.textContent = "ログイン情報が古くなっています。もう一度ログインしてください。";
+        throw new Error(authMessage.textContent);
       }
       throw new Error(`API request failed: ${response.status}${detail}`);
     }
@@ -2105,44 +2123,16 @@
     }
   }
 
-  const { searchPapers, renderPage } = globalThis.bunkenPaperSearch({
-    API_BASE_URL, state, fetchJson, renderPaperList, setBusy, formatOfficeError, tagFilterInput, collectionFilterInput,
+  const { searchPapers, renderResults, resetSearch } = globalThis.bunkenPaperSearch({
+    API_BASE_URL, state, fetchJson, renderPaperList, formatOfficeError, renderLibraryState,
+    searchInput, tagFilterInput, collectionFilterInput, refreshPapersButton, libraryToggleButton,
+    searchResults, searchMessage, libraryResults, libraryMessage,
   });
-
-  async function refreshPaperViews() {
-    const activeQuery = searchInput.value.trim();
-    const hasQuery = activeQuery || tagFilterInput.value.trim() || collectionFilterInput.value.trim();
-    const searchPromise = hasQuery ? searchPapers(activeQuery) : Promise.resolve([]);
-    const libraryPromise = state.isLibraryOpen ? searchPapers("") : Promise.resolve(state.libraryResults);
-    const [searchItems, libraryItems] = await Promise.all([searchPromise, libraryPromise]);
-
-    state.results = searchItems;
-    state.libraryResults = libraryItems;
-    state.hasLoadedLibrary = state.isLibraryOpen ? true : state.hasLoadedLibrary;
-
-    searchMessage.textContent = hasQuery
-      ? (searchItems.length === 0 ? "一致する文献はありません。" : `${searchItems.length} 件を表示しています。`)
-      : "タイトル、著者、雑誌名で検索できます。";
-
-    if (state.isLibraryOpen) {
-      libraryMessage.textContent = libraryItems.length === 0
-        ? "文献がまだありません。"
-        : `${libraryItems.length} 件の文献を表示しています。`;
-    }
-
-    renderResults();
-    renderLibraryResults();
-  }
 
   async function formatCitation(payload) {
     return fetchJson(`${API_BASE_URL}/api/addin/citations/format`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Bunken-User-Id": state.auth && state.auth.userId ? state.auth.userId : "",
-        "X-Bunken-Username": state.auth && state.auth.username ? state.auth.username : "",
-        "X-Bunken-Email": state.auth && state.auth.email ? state.auth.email : "",
-      },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify(Object.assign({}, payload, { customStyle: getCustomStyle(payload.style) })),
     });
   }
@@ -2150,12 +2140,7 @@
   async function formatBibliography(paperIds, style) {
     return fetchJson(`${API_BASE_URL}/api/addin/bibliography/format`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Bunken-User-Id": state.auth && state.auth.userId ? state.auth.userId : "",
-        "X-Bunken-Username": state.auth && state.auth.username ? state.auth.username : "",
-        "X-Bunken-Email": state.auth && state.auth.email ? state.auth.email : "",
-      },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ paperIds, style, customStyle: getCustomStyle(style) }),
     });
   }
@@ -2172,18 +2157,20 @@
     return fetchJson(`${API_BASE_URL}/api/addin/auth/session`, { method: "POST" });
   }
 
-  loginButton.addEventListener("click", async function () {
+  document.getElementById("login-form").addEventListener("submit", async function (event) {
+    event.preventDefault();
+    if (loginButton.disabled) return;
     setBusy(true);
     authMessage.textContent = "ログイン中...";
     try {
       const session = await login(emailInput.value.trim(), passwordInput.value);
       saveAuthState(session);
+      passwordInput.value = "";
       const documentState = await loadDocumentState();
       syncSummary(documentState);
       await loadDocumentCitationSummary(documentState);
-      passwordInput.value = "";
       authMessage.textContent = "ログインできました。";
-      setStatus("bunkenn にログインしました。");
+      setStatus("bunken にログインしました。");
     } catch (error) {
       authMessage.textContent = error && error.message ? error.message : "ログインに失敗しました。";
       setStatus(authMessage.textContent);
@@ -2196,116 +2183,20 @@
     ++state.citationSelectionVersion;
     window.clearTimeout(state.citationSelectionTimerId);
     saveAuthState(null);
-    state.results = [];
-    state.libraryResults = [];
-    state.hasLoadedLibrary = false;
-    libraryResults.innerHTML = "";
     state.documentCitations = [];
     state.documentInfo = null;
     state.documentSyncIssues = [];
     state.editingCitationControlId = "";
     state.editingCitation = null;
-    state.selectedPaper = null;
     state.isDocumentCitationsOpen = false;
     state.hasLoadedDocumentCitations = false;
-    searchInput.value = "";
-    tagFilterInput.value = "";
-    collectionFilterInput.value = "";
-    searchResults.innerHTML = "";
     renderDocumentCitationsPanelState();
     renderDocumentCitations();
     renderDocumentSyncIssues();
-    authMessage.textContent = "bunkenn のアカウントでログインすると、その人の文献だけが表示されます。";
+    authMessage.textContent = "bunken のアカウントで文献を表示します。";
     renderCitationEditPanel();
     selectionMessage.textContent = "文献を選ぶと本文に引用を挿入できます。";
     setStatus("ログアウトしました。");
-  });
-
-  searchInput.addEventListener("input", function () {
-    const query = searchInput.value.trim();
-    if (state.searchTimerId) { window.clearTimeout(state.searchTimerId); }
-    if (!query && !tagFilterInput.value.trim() && !collectionFilterInput.value.trim()) {
-      state.results = [];
-      searchMessage.textContent = "タイトル、著者、雑誌名、DOI、年、タグ、コレクションで検索できます。";
-      renderResults();
-      return;
-    }
-    state.searchTimerId = window.setTimeout(async function () {
-      setBusy(true);
-      searchMessage.textContent = "検索中...";
-      try {
-        state.results = await searchPapers(query);
-        searchMessage.textContent = state.results.length === 0
-          ? "一致する文献はありません。"
-          : `${state.results.length} 件を表示しています。`;
-        renderResults();
-      } catch (error) {
-        searchMessage.textContent = formatOfficeError(error, "検索に失敗しました。");
-      } finally {
-        setBusy(false);
-      }
-    }, 350);
-  });
-
-  [tagFilterInput, collectionFilterInput].forEach(function (input) {
-    input.addEventListener("input", function () {
-      if (state.searchTimerId) { window.clearTimeout(state.searchTimerId); }
-      state.searchTimerId = window.setTimeout(async function () {
-        setBusy(true);
-        searchMessage.textContent = "絞り込み中...";
-        try {
-          await refreshPaperViews();
-        } catch (error) {
-          searchMessage.textContent = formatOfficeError(error, "絞り込みに失敗しました。");
-        } finally {
-          setBusy(false);
-        }
-      }, 350);
-    });
-  });
-
-  refreshPapersButton.addEventListener("click", async function () {
-    setBusy(true);
-    searchMessage.textContent = "文献を更新しています...";
-    if (state.isLibraryOpen) {
-      libraryMessage.textContent = "文献一覧を更新しています...";
-    }
-    try {
-      await refreshPaperViews();
-      setStatus("文献一覧を更新しました。");
-    } catch (error) {
-      const message = formatOfficeError(error, "文献の更新に失敗しました。");
-      searchMessage.textContent = message;
-      if (state.isLibraryOpen) {
-        libraryMessage.textContent = message;
-      }
-      setStatus(message);
-    } finally {
-      setBusy(false);
-    }
-  });
-
-  libraryToggleButton.addEventListener("click", async function () {
-    state.isLibraryOpen = !state.isLibraryOpen;
-    renderLibraryState();
-    if (!state.isLibraryOpen || state.hasLoadedLibrary) {
-      return;
-    }
-
-    setBusy(true);
-    libraryMessage.textContent = "文献一覧を読み込んでいます...";
-    try {
-      state.libraryResults = await searchPapers("");
-      state.hasLoadedLibrary = true;
-      libraryMessage.textContent = state.libraryResults.length === 0
-        ? "文献がまだありません。"
-        : `${state.libraryResults.length} 件の文献を表示しています。`;
-      renderLibraryResults();
-    } catch (error) {
-      libraryMessage.textContent = formatOfficeError(error, "文献一覧の読み込みに失敗しました。");
-    } finally {
-      setBusy(false);
-    }
   });
 
   documentCitationsToggleButton.addEventListener("click", async function () {
@@ -2329,6 +2220,16 @@
     } finally {
       setBusy(false);
     }
+  });
+
+  document.getElementById("jump-citation").addEventListener("click", () => {
+    const heading = document.getElementById("citation-heading");
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView({ block: "start" });
+  });
+  document.getElementById("jump-search").addEventListener("click", () => {
+    searchInput.focus();
+    searchInput.select();
   });
 
   insertCitationButton.addEventListener("click", async function () {
@@ -2900,7 +2801,7 @@
           state.auth.username = session.username;
           saveAuthState(state.auth);
           syncSummary(documentState);
-          setStatus("bunkenn に接続しました。");
+          setStatus("bunken に接続しました。");
         } else {
           saveAuthState(null);
           setStatus("ログインしてください。");
